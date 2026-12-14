@@ -63,10 +63,10 @@ export function cliSettings(): AISettings {
 
 /** Settings for NameQuery: the naming provider and model (fast default when none is chosen). */
 function nameSettings(): AISettings {
-  const p = nameProvider() ?? settings.aiProvider;
-  // a model only belongs to an explicitly chosen provider ("" follows the main provider)
-  const m = settings.nameProvider ? settings.nameModel : "";
-  return { provider: p, baseUrl: "", model: m || DEFAULT_NAME_MODELS[p], keepAlive: "" };
+  const p = settings.nameProvider;
+  // "" (same as above): the provider and model of the main AI features
+  if (p === "" || p === "off") return cliSettings();
+  return { provider: p, baseUrl: "", model: settings.nameModel || DEFAULT_NAME_MODELS[p], keepAlive: "" };
 }
 
 /** Local Ollama settings for inline suggestions. */

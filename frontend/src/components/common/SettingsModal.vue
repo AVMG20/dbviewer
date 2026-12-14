@@ -97,18 +97,18 @@ function defaultLabel(model: string) {
   return model ? `Default (${model})` : `Default (the CLI's own default)`;
 }
 
-// Tab naming: "provider|model" in one select ("" = same provider, fast default; "off").
+// Tab naming: "off", "same" (the provider and model above) or "provider|model" ("" model = that provider's default).
 const nameChoice = computed({
-  get: () => (settings.nameProvider === "off" ? "off" : settings.nameProvider ? `${settings.nameProvider}|${settings.nameModel}` : `|${settings.nameModel}`),
+  get: () => (settings.nameProvider === "off" ? "off" : settings.nameProvider ? `${settings.nameProvider}|${settings.nameModel}` : "same"),
   set: (v: string) => {
-    if (v === "off") {
-      settings.nameProvider = "off";
+    if (v === "off" || v === "same") {
+      settings.nameProvider = v === "off" ? "off" : "";
       settings.nameModel = "";
-      return;
+    } else {
+      const [p, m] = v.split("|");
+      settings.nameProvider = p as AIProvider;
+      settings.nameModel = m ?? "";
     }
-    const [p, m] = v.split("|");
-    settings.nameProvider = (p as AIProvider) || "";
-    settings.nameModel = m ?? "";
     loadVisible();
   },
 });
@@ -117,14 +117,14 @@ const nameGroups = computed(() =>
     provider: p.v,
     label: p.l,
     options: [
-      { value: `${p.v}|`, label: `${p.l} · fast default${DEFAULT_NAME_MODELS[p.v] ? ` (${DEFAULT_NAME_MODELS[p.v]})` : ""}` },
-      ...modelOptions(p.v, settings.nameProvider === p.v ? settings.nameModel : "").map((m) => ({ value: `${p.v}|${m.name}`, label: `${p.l} · ${m.label}` })),
+      { value: `${p.v}|`, label: defaultLabel(DEFAULT_NAME_MODELS[p.v]) },
+      ...modelOptions(p.v, settings.nameProvider === p.v ? settings.nameModel : "").map((m) => ({ value: `${p.v}|${m.name}`, label: m.label })),
     ],
   })),
 );
-const sameProviderLabel = computed(() => {
-  const m = DEFAULT_NAME_MODELS[settings.aiProvider];
-  return `Same as above · fast default${m ? ` (${m})` : ""}`;
+const sameLabel = computed(() => {
+  const m = mainModel.value || DEFAULT_AI_MODELS[settings.aiProvider];
+  return `Same as above (${providerLabel(settings.aiProvider)}${m ? ` · ${m}` : ""})`;
 });
 
 // ---- Local AI (Ollama: inline suggestions only) ---------------------------------------
@@ -263,7 +263,7 @@ function reset() {
         <div>
           <select id="set-name-model" v-model="nameChoice" class="input sel w-full">
             <option value="off">Off (use the table name)</option>
-            <option :value="`|${settings.nameProvider === '' ? settings.nameModel : ''}`">{{ sameProviderLabel }}{{ settings.nameProvider === "" && settings.nameModel ? ` · ${settings.nameModel}` : "" }}</option>
+            <option value="same">{{ sameLabel }}</option>
             <optgroup v-for="g in nameGroups" :key="g.provider" :label="g.label">
               <option v-for="o in g.options" :key="o.value" :value="o.value">{{ o.label }}</option>
             </optgroup>

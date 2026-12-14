@@ -21,7 +21,7 @@ export const DEFAULT_AI_MODELS: Record<AIProvider, string> = {
   codex: "",
   agy: "gemini-4-hydrogen-medium",
 };
-/** Fast default model per provider for tab naming ("" = the CLI's own default). */
+/** Default model per provider when tab naming uses its own provider ("" = the CLI's own default). */
 export const DEFAULT_NAME_MODELS: Record<AIProvider, string> = {
   claude: "haiku",
   codex: "",
@@ -50,7 +50,7 @@ export interface Settings {
   aiModels: Record<AIProvider, string>;
   /** Provider for console tab / saved query naming; "" = same as aiProvider, "off" = no AI naming. */
   nameProvider: AIProvider | "" | "off";
-  /** Model for naming; "" = the provider's fast default (e.g. haiku). */
+  /** Model for naming with its own provider; "" = that provider's default (e.g. haiku). */
   nameModel: string;
   /** Inline suggestions (ghost text) in the SQL console through local Ollama. Off by default. */
   aiInline: boolean;
