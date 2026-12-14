@@ -20,11 +20,36 @@ import (
 const (
 	// ProviderAgy runs prompts through the Antigravity CLI (`agy`).
 	ProviderAgy = "agy"
+	// ProviderClaude runs prompts through the Claude Code CLI (`claude`).
+	ProviderClaude = "claude"
+	// ProviderCodex runs prompts through the Codex CLI (`codex`).
+	ProviderCodex = "codex"
 	// ProviderOllama runs prompts through a local Ollama server.
 	ProviderOllama = "ollama"
 	// DefaultAgyModel is the default Antigravity CLI model (Hydrogen).
 	DefaultAgyModel = "gemini-4-hydrogen-medium"
 )
+
+// IsCLIProvider reports whether provider runs through a local agent CLI (agy, claude, codex)
+// rather than Ollama.
+func IsCLIProvider(provider string) bool {
+	switch provider {
+	case ProviderAgy, ProviderClaude, ProviderCodex:
+		return true
+	}
+	return false
+}
+
+// DefaultModel is the model used for a CLI provider when none is chosen ("" = the CLI's default).
+func DefaultModel(provider string) string {
+	switch provider {
+	case ProviderAgy:
+		return DefaultAgyModel
+	case ProviderClaude:
+		return DefaultClaudeModel
+	}
+	return ""
+}
 
 // AgyClient runs AI prompts and model discovery through the Antigravity CLI (`agy`).
 type AgyClient struct {
@@ -37,30 +62,38 @@ func NewAgyClient() *AgyClient {
 	return &AgyClient{}
 }
 
-// FindAgyBinary locates the `agy` executable, checking PATH and common user/Homebrew
-// install directories (macOS .app bundles launch with a minimal PATH).
+// FindAgyBinary locates the `agy` executable (see findCLI).
 func FindAgyBinary() (string, error) {
-	if p, err := exec.LookPath("agy"); err == nil {
+	return findCLI("agy", "Antigravity CLI (agy)", filepath.Join(".antigravity", "bin", "agy"))
+}
+
+// findCLI locates a CLI executable, checking PATH and common user/Homebrew install
+// directories (macOS .app bundles launch with a minimal PATH). extraHome lists more
+// candidate paths relative to the home directory.
+func findCLI(name, label string, extraHome ...string) (string, error) {
+	if p, err := exec.LookPath(name); err == nil {
 		return p, nil
 	}
 	var candidates []string
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		candidates = append(candidates,
-			filepath.Join(home, ".local", "bin", "agy"),
-			filepath.Join(home, "bin", "agy"),
-			filepath.Join(home, ".antigravity", "bin", "agy"),
+			filepath.Join(home, ".local", "bin", name),
+			filepath.Join(home, "bin", name),
 		)
+		for _, rel := range extraHome {
+			candidates = append(candidates, filepath.Join(home, rel))
+		}
 	}
 	candidates = append(candidates,
-		"/opt/homebrew/bin/agy",
-		"/usr/local/bin/agy",
+		"/opt/homebrew/bin/"+name,
+		"/usr/local/bin/"+name,
 	)
 	for _, p := range candidates {
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
 			return p, nil
 		}
 	}
-	return "", model.Errf(model.ErrNotConnected, "Antigravity CLI (agy) was not found. Install it and ensure `agy` is available (e.g. ~/.local/bin/agy).")
+	return "", model.Errf(model.ErrNotConnected, "%s was not found. Install it and ensure `%s` is available (e.g. ~/.local/bin/%s).", label, name, name)
 }
 
 func (c *AgyClient) binary() (string, error) {

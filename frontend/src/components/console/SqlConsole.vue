@@ -37,7 +37,7 @@ import SqlEditor, { type SchemaTable } from "./SqlEditor.vue";
 import AiPrompt, { type AiMode, type AiTarget, type AiTask } from "./AiPrompt.vue";
 import AiAnswer, { type AiAnswerRequest } from "./AiAnswer.vue";
 import { discardInline, endInline, getInline, retargetInline, startInline } from "./aiInline";
-import { aiError, aiInlineReady, aiNameReady, aiOffMessage, aiReady, completeSql, inlineModel, sqlTask, textTask, warmInline, type AiJob } from "@/lib/ai";
+import { aiError, aiLabel, aiInlineReady, aiNameReady, aiOffMessage, aiReady, completeSql, inlineModel, sqlTask, textTask, warmInline, type AiJob } from "@/lib/ai";
 import type { GhostOptions } from "./aiGhost";
 import { cellText } from "@/lib/format";
 import type { AITextResult } from "@/api";
@@ -805,7 +805,7 @@ function aiMenuItems(): MenuItem[] {
 
 /**
  * Names the console tab automatically once after the first successful query: uses AI
- * (local Ollama when configured, else Antigravity CLI) or falls back to the first table.
+ * (the naming provider and model from Settings) or falls back to the first table.
  * Subsequent runs leave the title alone; right-click the tab to "Rename with AI" again.
  */
 let titleJob: AiJob<AITextResult> | null = null;
@@ -939,7 +939,7 @@ function onWinKey(e: KeyboardEvent) {
       <button class="btn ghost" :title="kbd('Format the selection, or the whole script (⌥⇧F)')" @click="formatEditor">Format</button>
       <button
         v-if="aiAvailable" class="btn ghost ai" :class="{ on: !!aiEl }"
-        :title="kbd(`Write or change SQL with ${settings.aiModel} (⌘\\)`)" @click="openAi()"
+        :title="kbd(`Write or change SQL with ${aiLabel()} (⌘\\)`)" @click="openAi()"
       ><Icon name="sparkle" /> AI <kbd>{{ kbd("⌘\\") }}</kbd></button>
       <button
         v-if="aiAvailable" class="btn ghost aim" title="More AI actions: explain, fix, what's slow, convert"

@@ -4,10 +4,10 @@
 import { computed, onMounted, ref, watch } from "vue";
 import { useUiStore } from "@/stores/ui";
 import {
-  DEFAULT_AI_MODEL, DEFAULT_OLLAMA_URL, DEFAULT_SETTINGS, PAGE_SIZES, settings,
-  type AIKeepAlive, type DateStyle, type Density, type NullStyle,
+  AI_PROVIDERS, DEFAULT_AI_MODELS, DEFAULT_NAME_MODELS, DEFAULT_OLLAMA_URL, PAGE_SIZES, defaultSettings, settings,
+  type AIKeepAlive, type AIProvider, type DateStyle, type Density, type NullStyle,
 } from "@/lib/settings";
-import { aiError, listAgyModels, listOllamaModels, pickDefaultAgyModel, pickDefaultOllamaModel } from "@/lib/ai";
+import { aiError, listCliModels, listOllamaModels, pickDefaultOllamaModel, providerLabel } from "@/lib/ai";
 import type { AIModel } from "@/api";
 import type { Theme } from "@/types";
 import { kbd } from "@/lib/kbd";
@@ -38,43 +38,96 @@ const DATES = computed<{ v: DateStyle; l: string }[]>(() => [
 ]);
 const zoomPct = computed(() => Math.round(settings.zoom * 100) + "%");
 
-// ---- AI (Antigravity CLI) -------------------------------------------------------------
-const agyModels = ref<AIModel[]>([]);
-const agyState = ref<"idle" | "loading" | "ok" | "error">("idle");
-const agyError = ref("");
-let agySeq = 0;
+// ---- AI (agent CLIs) -----------------------------------------------------------------
+type LoadState = "idle" | "loading" | "ok" | "error";
+interface CliModels { state: LoadState; list: AIModel[]; error: string; seq: number }
+const cli = ref<Record<AIProvider, CliModels>>({
+  claude: { state: "idle", list: [], error: "", seq: 0 },
+  codex: { state: "idle", list: [], error: "", seq: 0 },
+  agy: { state: "idle", list: [], error: "", seq: 0 },
+});
+const cur = computed(() => cli.value[settings.aiProvider]);
+const cliName = computed(() => AI_PROVIDERS.find((p) => p.v === settings.aiProvider)?.cli ?? settings.aiProvider);
 
-async function loadAgyModels() {
-  const seq = ++agySeq;
-  agyState.value = "loading";
-  agyError.value = "";
+async function loadModels(p: AIProvider, force = false) {
+  const st = cli.value[p];
+  if (!force && (st.state === "ok" || st.state === "loading")) return;
+  const seq = ++st.seq;
+  st.state = "loading";
+  st.error = "";
   try {
-    const list = await listAgyModels();
-    if (seq !== agySeq) return;
-    agyModels.value = list;
-    agyState.value = "ok";
-    if (!settings.aiModel) settings.aiModel = pickDefaultAgyModel(list);
+    const list = await listCliModels(p);
+    if (seq !== st.seq) return;
+    st.list = list;
+    st.state = "ok";
   } catch (e) {
-    if (seq !== agySeq) return;
-    agyModels.value = [];
-    agyState.value = "error";
-    agyError.value = aiError(e)?.message ?? "Could not run Antigravity CLI (agy)";
+    if (seq !== st.seq) return;
+    st.list = [];
+    st.state = "error";
+    st.error = aiError(e)?.message ?? `Could not run ${providerLabel(p)}`;
   }
+}
+const nameProv = computed<AIProvider | null>(() => (settings.nameProvider === "off" ? null : settings.nameProvider || settings.aiProvider));
+function loadVisible() {
+  if (!settings.aiEnabled) return;
+  void loadModels(settings.aiProvider);
+  if (nameProv.value) void loadModels(nameProv.value);
 }
 function setAiEnabled(on: boolean) {
   settings.aiEnabled = on;
-  if (on && !settings.aiModel) settings.aiModel = DEFAULT_AI_MODEL;
-  if (on && agyState.value !== "ok") void loadAgyModels();
+  loadVisible();
 }
-const agyModelOptions = computed<AIModel[]>(() => {
-  const cur = settings.aiModel || DEFAULT_AI_MODEL;
-  if (agyModels.value.some((m) => m.name === cur)) return agyModels.value;
-  const fallbackLabel = cur === DEFAULT_AI_MODEL ? "Gemini 4 Hydrogen (Medium)" : cur;
-  return [{ name: cur, label: fallbackLabel, sizeBytes: 0, parameterSize: "", family: "" }, ...agyModels.value];
-});
-const agyModelMissing = computed(() => agyState.value === "ok" && !!settings.aiModel && !agyModels.value.some((m) => m.name === settings.aiModel));
+function setProvider(p: AIProvider) {
+  settings.aiProvider = p;
+  loadVisible();
+}
 
-// ---- Local AI (Ollama: tab naming & inline autocomplete) ------------------------------
+/** Model options of a provider, with the current value first when the CLI did not list it. */
+function modelOptions(p: AIProvider, current: string): { name: string; label: string }[] {
+  const list = cli.value[p].list.map((m) => ({ name: m.name, label: m.label && m.label !== m.name ? `${m.label} (${m.name})` : m.name }));
+  if (current && !list.some((m) => m.name === current)) list.unshift({ name: current, label: current });
+  return list;
+}
+const mainModel = computed({
+  get: () => settings.aiModels[settings.aiProvider] ?? "",
+  set: (v: string) => (settings.aiModels[settings.aiProvider] = v),
+});
+const mainModelMissing = computed(() => cur.value.state === "ok" && !!mainModel.value && !cur.value.list.some((m) => m.name === mainModel.value));
+function defaultLabel(model: string) {
+  return model ? `Default (${model})` : `Default (the CLI's own default)`;
+}
+
+// Tab naming: "provider|model" in one select ("" = same provider, fast default; "off").
+const nameChoice = computed({
+  get: () => (settings.nameProvider === "off" ? "off" : settings.nameProvider ? `${settings.nameProvider}|${settings.nameModel}` : `|${settings.nameModel}`),
+  set: (v: string) => {
+    if (v === "off") {
+      settings.nameProvider = "off";
+      settings.nameModel = "";
+      return;
+    }
+    const [p, m] = v.split("|");
+    settings.nameProvider = (p as AIProvider) || "";
+    settings.nameModel = m ?? "";
+    loadVisible();
+  },
+});
+const nameGroups = computed(() =>
+  AI_PROVIDERS.map((p) => ({
+    provider: p.v,
+    label: p.l,
+    options: [
+      { value: `${p.v}|`, label: `${p.l} · fast default${DEFAULT_NAME_MODELS[p.v] ? ` (${DEFAULT_NAME_MODELS[p.v]})` : ""}` },
+      ...modelOptions(p.v, settings.nameProvider === p.v ? settings.nameModel : "").map((m) => ({ value: `${p.v}|${m.name}`, label: `${p.l} · ${m.label}` })),
+    ],
+  })),
+);
+const sameProviderLabel = computed(() => {
+  const m = DEFAULT_NAME_MODELS[settings.aiProvider];
+  return `Same as above · fast default${m ? ` (${m})` : ""}`;
+});
+
+// ---- Local AI (Ollama: inline suggestions only) ---------------------------------------
 const KEEP: { v: AIKeepAlive; l: string }[] = [
   { v: "0", l: "Unload right away" },
   { v: "1m", l: "1 min" },
@@ -82,7 +135,7 @@ const KEEP: { v: AIKeepAlive; l: string }[] = [
   { v: "30m", l: "30 min" },
 ];
 const ollamaModels = ref<AIModel[]>([]);
-const ollamaState = ref<"idle" | "loading" | "ok" | "error">("idle");
+const ollamaState = ref<LoadState>("idle");
 const ollamaError = ref("");
 const ollamaUrlDraft = ref(settings.ollamaUrl);
 let ollamaSeq = 0;
@@ -96,7 +149,7 @@ async function loadOllamaModels() {
     if (seq !== ollamaSeq) return;
     ollamaModels.value = list;
     ollamaState.value = "ok";
-    if (settings.ollamaEnabled && !settings.ollamaModel) settings.ollamaModel = pickDefaultOllamaModel(list);
+    if (settings.aiInline && !settings.ollamaModel) settings.ollamaModel = pickDefaultOllamaModel(list);
   } catch (e) {
     if (seq !== ollamaSeq) return;
     ollamaModels.value = [];
@@ -104,8 +157,8 @@ async function loadOllamaModels() {
     ollamaError.value = aiError(e)?.message ?? "Could not reach Ollama";
   }
 }
-function setOllamaEnabled(on: boolean) {
-  settings.ollamaEnabled = on;
+function setInline(on: boolean) {
+  settings.aiInline = on;
   if (on) void loadOllamaModels();
 }
 function commitOllamaUrl() {
@@ -117,18 +170,15 @@ function commitOllamaUrl() {
 }
 watch(() => settings.ollamaUrl, (v) => (ollamaUrlDraft.value = v));
 const ollamaModelMissing = computed(() => ollamaState.value === "ok" && !!settings.ollamaModel && !ollamaModels.value.some((m) => m.name === settings.ollamaModel));
-const inlineModelMissing = computed(() => ollamaState.value === "ok" && !!settings.aiInlineModel && !ollamaModels.value.some((m) => m.name === settings.aiInlineModel));
 const fmtSize = (b: number) => (b >= 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${Math.round(b / 1e6)} MB`);
 
 onMounted(() => {
-  if (settings.aiEnabled) void loadAgyModels();
-  if (settings.ollamaEnabled) void loadOllamaModels();
+  loadVisible();
+  if (settings.aiInline) void loadOllamaModels();
 });
 
 function reset() {
-  Object.assign(settings, DEFAULT_SETTINGS);
-  agyModels.value = [];
-  agyState.value = "idle";
+  Object.assign(settings, defaultSettings());
   ollamaModels.value = [];
   ollamaState.value = "idle";
   ui.setTheme("system");
@@ -177,46 +227,64 @@ function reset() {
         <div class="help">Display only. Editing, copying and filters always use the stored value.</div>
       </div>
 
-      <div class="sect">AI <span class="dim">· Antigravity CLI (agy)</span></div>
+      <div class="sect">AI <span class="dim">· agent CLI</span></div>
 
-      <label>Antigravity CLI</label>
+      <label>AI</label>
       <div>
-        <div class="seg" role="radiogroup" aria-label="Antigravity CLI">
+        <div class="seg" role="radiogroup" aria-label="AI">
           <button :class="{ on: !settings.aiEnabled }" role="radio" :aria-checked="!settings.aiEnabled" @click="setAiEnabled(false)">Off</button>
           <button :class="{ on: settings.aiEnabled }" role="radio" :aria-checked="settings.aiEnabled" @click="setAiEnabled(true)">On</button>
         </div>
-        <div class="help">{{ kbd("⌘\\ writes or changes SQL, fixes failed queries, explains queries & plans, converts dialects, and filters tables.") }}</div>
+        <div class="help">{{ kbd("⌘\\ writes or changes SQL, fixes failed queries, explains queries & plans, converts dialects, filters tables, and names console tabs.") }}</div>
       </div>
 
       <template v-if="settings.aiEnabled">
+        <label>Provider</label>
+        <div class="seg" role="radiogroup" aria-label="AI provider">
+          <button v-for="p in AI_PROVIDERS" :key="p.v" :class="{ on: settings.aiProvider === p.v }" role="radio" :aria-checked="settings.aiProvider === p.v" @click="setProvider(p.v)">{{ p.l }}</button>
+        </div>
+
         <label for="set-ai-model">Model</label>
         <div>
           <div class="flex items-center gap-1.5">
-            <select id="set-ai-model" v-model="settings.aiModel" class="input sel flex-1">
-              <option v-for="m in agyModelOptions" :key="m.name" :value="m.name">{{ m.label && m.label !== m.name ? `${m.label} (${m.name})` : m.name }}</option>
+            <select id="set-ai-model" v-model="mainModel" class="input sel flex-1">
+              <option value="">{{ defaultLabel(DEFAULT_AI_MODELS[settings.aiProvider]) }}</option>
+              <option v-for="m in modelOptions(settings.aiProvider, mainModel)" :key="m.name" :value="m.name">{{ m.label }}</option>
             </select>
-            <button class="btn icon" title="Reload available models from agy" aria-label="Reload Antigravity models" :disabled="agyState === 'loading'" @click="loadAgyModels"><Icon name="refresh" /></button>
+            <button class="btn icon" :title="`Reload available models from ${cliName}`" aria-label="Reload models" :disabled="cur.state === 'loading'" @click="loadModels(settings.aiProvider, true)"><Icon name="refresh" /></button>
           </div>
-          <div v-if="agyState === 'loading'" class="help">Loading models from Antigravity CLI…</div>
-          <div v-else-if="agyState === 'error'" class="help bad">{{ agyError }}</div>
-          <div v-else-if="agyModelMissing" class="help bad">{{ settings.aiModel }} was not listed by <span class="mono">agy models</span>. Pick an available model above.</div>
-          <div v-else-if="agyState === 'ok'" class="help">{{ agyModels.length }} model{{ agyModels.length === 1 ? "" : "s" }} available via <span class="mono">agy</span>. Prompts and relevant table/column names are sent; no data rows.</div>
-          <div v-else class="help">Prompts and relevant table/column names are sent via <span class="mono">agy</span>. No data rows.</div>
+          <div v-if="cur.state === 'loading'" class="help">Loading models from <span class="mono">{{ cliName }}</span>…</div>
+          <div v-else-if="cur.state === 'error'" class="help bad">{{ cur.error }}</div>
+          <div v-else-if="mainModelMissing" class="help bad">{{ mainModel }} was not listed by <span class="mono">{{ cliName }}</span>. Pick an available model above.</div>
+          <div v-else class="help">Runs through <span class="mono">{{ cliName }}</span> with your own login. Prompts and relevant table/column names are sent; no data rows.</div>
+        </div>
+
+        <label for="set-name-model">Tab naming</label>
+        <div>
+          <select id="set-name-model" v-model="nameChoice" class="input sel w-full">
+            <option value="off">Off (use the table name)</option>
+            <option :value="`|${settings.nameProvider === '' ? settings.nameModel : ''}`">{{ sameProviderLabel }}{{ settings.nameProvider === "" && settings.nameModel ? ` · ${settings.nameModel}` : "" }}</option>
+            <optgroup v-for="g in nameGroups" :key="g.provider" :label="g.label">
+              <option v-for="o in g.options" :key="o.value" :value="o.value">{{ o.label }}</option>
+            </optgroup>
+          </select>
+          <div v-if="nameProv && cli[nameProv].state === 'error'" class="help bad">{{ cli[nameProv].error }}</div>
+          <div v-else class="help">Names console tabs and saved queries. A small, fast model like <span class="mono">haiku</span> is plenty.</div>
         </div>
       </template>
 
-      <div class="sect">Local AI <span class="dim">· Ollama (tab naming &amp; autocomplete)</span></div>
+      <div class="sect">Local AI <span class="dim">· Ollama (inline suggestions)</span></div>
 
-      <label>Local Ollama</label>
+      <label>Inline suggestions</label>
       <div>
-        <div class="seg" role="radiogroup" aria-label="Local Ollama">
-          <button :class="{ on: !settings.ollamaEnabled }" role="radio" :aria-checked="!settings.ollamaEnabled" @click="setOllamaEnabled(false)">Off</button>
-          <button :class="{ on: settings.ollamaEnabled }" role="radio" :aria-checked="settings.ollamaEnabled" @click="setOllamaEnabled(true)">On</button>
+        <div class="seg" role="radiogroup" aria-label="Inline suggestions">
+          <button :class="{ on: !settings.aiInline }" role="radio" :aria-checked="!settings.aiInline" @click="setInline(false)">Off</button>
+          <button :class="{ on: settings.aiInline }" role="radio" :aria-checked="settings.aiInline" @click="setInline(true)">On</button>
         </div>
-        <div class="help">Runs locally for fast console tab naming and inline ghost-text autocomplete while typing.</div>
+        <div class="help">Suggests the rest of the line as gray text while you type in the SQL console; Tab accepts it. Runs on a local Ollama model.</div>
       </div>
 
-      <template v-if="settings.ollamaEnabled">
+      <template v-if="settings.aiInline">
         <label for="set-ollama-url">Ollama URL</label>
         <div>
           <input id="set-ollama-url" v-model="ollamaUrlDraft" class="input w-full mono" spellcheck="false" :placeholder="DEFAULT_OLLAMA_URL" @change="commitOllamaUrl" @keydown.enter="commitOllamaUrl" />
@@ -226,7 +294,7 @@ function reset() {
         <label for="set-ollama-model">Model</label>
         <div>
           <div class="flex items-center gap-1.5">
-            <input id="set-ollama-model" v-model.trim="settings.ollamaModel" class="input mono flex-1" list="set-ollama-models" spellcheck="false" placeholder="e.g. qwen3:4b-instruct" />
+            <input id="set-ollama-model" v-model.trim="settings.ollamaModel" class="input mono flex-1" list="set-ollama-models" spellcheck="false" placeholder="e.g. qwen2.5-coder:1.5b" />
             <datalist id="set-ollama-models">
               <option v-for="m in ollamaModels" :key="m.name" :value="m.name">{{ [m.parameterSize, fmtSize(m.sizeBytes)].filter(Boolean).join(" · ") }}</option>
             </datalist>
@@ -234,9 +302,9 @@ function reset() {
           </div>
           <div v-if="ollamaState === 'loading'" class="help">Checking Ollama…</div>
           <div v-else-if="ollamaState === 'error'" class="help bad">{{ ollamaError }}</div>
-          <div v-else-if="ollamaState === 'ok' && !ollamaModels.length" class="help bad">Ollama is running but has no models. Install one, e.g. <span class="mono">ollama pull qwen3:4b-instruct</span></div>
+          <div v-else-if="ollamaState === 'ok' && !ollamaModels.length" class="help bad">Ollama is running but has no models. Install one, e.g. <span class="mono">ollama pull qwen2.5-coder:1.5b</span></div>
           <div v-else-if="ollamaModelMissing" class="help bad">{{ settings.ollamaModel }} is not installed. Pick one of the {{ ollamaModels.length }} installed models, or run <span class="mono">ollama pull {{ settings.ollamaModel }}</span></div>
-          <div v-else-if="ollamaState === 'ok'" class="help">{{ ollamaModels.length }} model{{ ollamaModels.length === 1 ? "" : "s" }} installed. Used for console tab naming and inline suggestions.</div>
+          <div v-else class="help">A small coder model (e.g. <span class="mono">qwen2.5-coder:1.5b</span>) is fast and fills in the middle of a query.</div>
         </div>
 
         <label>Keep loaded</label>
@@ -246,24 +314,6 @@ function reset() {
           </div>
           <div class="help">How long Ollama keeps the model in memory after a request.</div>
         </div>
-
-        <label>Inline suggestions</label>
-        <div>
-          <div class="seg" role="radiogroup" aria-label="Inline suggestions">
-            <button :class="{ on: !settings.aiInline }" role="radio" :aria-checked="!settings.aiInline" @click="settings.aiInline = false">Off</button>
-            <button :class="{ on: settings.aiInline }" role="radio" :aria-checked="settings.aiInline" @click="settings.aiInline = true">On</button>
-          </div>
-          <div class="help">Suggests the rest of the line as gray text while you type in the SQL console; Tab accepts it.</div>
-        </div>
-
-        <template v-if="settings.aiInline">
-          <label for="set-ai-inline-model">Suggestion model</label>
-          <div>
-            <input id="set-ai-inline-model" v-model.trim="settings.aiInlineModel" class="input mono w-full" list="set-ollama-models" spellcheck="false" :placeholder="settings.ollamaModel ? `Same as above (${settings.ollamaModel})` : 'Same as above'" />
-            <div v-if="inlineModelMissing" class="help bad">{{ settings.aiInlineModel }} is not installed. Run <span class="mono">ollama pull {{ settings.aiInlineModel }}</span> or leave this empty.</div>
-            <div v-else class="help">Empty = the Ollama model above. A small coder model (e.g. <span class="mono">qwen2.5-coder:1.5b</span>) is faster and fills in the middle of a query.</div>
-          </div>
-        </template>
       </template>
     </div>
     <template #footer>

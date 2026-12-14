@@ -378,7 +378,7 @@ export const useUiStore = defineStore("ui", () => {
     applyZoom();
   }
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
-  watch([theme, sidebarWidth, sidebarVisible, () => ({ ...settings })], () => {
+  watch([theme, sidebarWidth, sidebarVisible, () => JSON.stringify(settings)], () => {
     if (!prefsLoaded) return;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(() => {

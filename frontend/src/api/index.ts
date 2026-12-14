@@ -142,9 +142,9 @@ export const dataApi = {
   FetchPage: dataRaw.FetchPage as (req: PageRequest) => CancellablePromise<QueryResult>,
 };
 /**
- * AI service: supports both Antigravity CLI (`provider: "agy"`) and local Ollama (`provider: "ollama"`).
- * AgyModels() lists Antigravity CLI models (`agy models`); Models(baseUrl) lists local Ollama models.
- * Warm(settings) / Unload(settings) manage local Ollama model memory (no-op for Antigravity CLI).
+ * AI service: agent CLIs (`provider: "claude" | "codex" | "agy"`) and local Ollama (`provider: "ollama"`).
+ * CLIModels(provider) lists an agent CLI's models; Models(baseUrl) lists local Ollama models.
+ * Warm(settings) / Unload(settings) manage local Ollama model memory (no-op for the agent CLIs).
  * GenerateSQL(req), FixSQL, ConvertSQL stream "ai:chunk" SQL events; ExplainSQL and ExplainPlan
  * stream text events; NameQuery and FilterRows are non-streamed. CompleteSQL suggests inline ghost text.
  */

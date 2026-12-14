@@ -1,14 +1,15 @@
 <script setup lang="ts">
 // Inline AI prompt (⌘\ in the SQL console), rendered into the block widget of an inline edit
-// session (aiInline.ts) via <Teleport> from SqlConsole. Generates / changes SQL via Antigravity CLI
-// (lib/ai.ts), streams it into the editor as a preview, then Accept (Tab / ↵ on an empty
+// session (aiInline.ts) via <Teleport> from SqlConsole. Generates / changes SQL via the chosen agent
+// CLI (lib/ai.ts), streams it into the editor as a preview, then Accept (Tab / ↵ on an empty
 // input), Accept & run (⌘↵), Discard (Esc) or Retry. A new instruction refines the preview.
 // With a `task` (Fix with AI, Convert to …) the task runs at once over the target; the prompt
 // then refines its result the same way.
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import type { EditorView } from "@codemirror/view";
 import type { AIChunk, AISQLResult } from "@/api";
-import { aiError, fmtDuration, generateSql, promptHistory, rememberPrompt, type AiJob } from "@/lib/ai";
+import { aiError, fmtDuration, generateSql, promptHistory, providerLabel, rememberPrompt, type AiJob } from "@/lib/ai";
+import { settings } from "@/lib/settings";
 import { kbd } from "@/lib/kbd";
 import { isMod } from "@/lib/keys";
 import { useUiStore } from "@/stores/ui";
@@ -228,7 +229,7 @@ const placeholder = computed(() =>
       ? "How should the query change? e.g. only paid orders, add the customer email"
       : "Describe the query, e.g. orders from last week with the customer email",
 );
-const runningText = computed(() => (thinking.value ? "Thinking…" : gotChunk.value ? "Writing…" : "Waiting for Antigravity…"));
+const runningText = computed(() => (thinking.value ? "Thinking…" : gotChunk.value ? "Writing…" : `Waiting for ${providerLabel(settings.aiProvider)}…`));
 const taskTitle = computed(() => (props.task ? props.task.doing : ""));
 
 onMounted(() => {

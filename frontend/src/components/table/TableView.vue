@@ -31,7 +31,7 @@ import RecordPanel from "./RecordPanel.vue";
 import NavMenu from "./NavMenu.vue";
 import { incomingForRow, loadLinks, navEntries, navigableColumns, type Links, type NavEntry } from "@/lib/fkNav";
 import SqlClauseInput from "./SqlClauseInput.vue";
-import { aiError, aiOffMessage, aiReady, filterTask, fmtDuration, type AiJob } from "@/lib/ai";
+import { aiError, aiLabel, aiOffMessage, aiReady, filterTask, fmtDuration, type AiJob } from "@/lib/ai";
 import type { AIFilterResult } from "@/api";
 
 const props = defineProps<{ tab: Tab; active: boolean }>();
@@ -1136,7 +1136,7 @@ function onAltClick(row: number, col: number) {
           @apply="applyClauses" @escape="revertAiSuggestion" @ai="openAiFilter"
         />
         <button
-          v-if="aiAvailable" class="btn ghost aib" :title="kbd(`Filter in plain language with ${settings.aiModel} (⌘\\)`)" aria-label="Filter with AI"
+          v-if="aiAvailable" class="btn ghost aib" :title="kbd(`Filter in plain language with ${aiLabel()} (⌘\\)`)" aria-label="Filter with AI"
           @click="openAiFilter"
         ><Icon name="sparkle" /></button>
         <SqlClauseInput v-model="orderDraft" label="ORDER BY" :driver="driver" placeholder="e.g. id DESC" :columns="colNames" @apply="applyClauses" @escape="revertAiSuggestion" @ai="openAiFilter" />

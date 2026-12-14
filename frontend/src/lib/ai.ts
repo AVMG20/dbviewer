@@ -1,73 +1,83 @@
 // AI helpers shared by every AI feature:
-// - Antigravity CLI (`agy`): writing/changing SQL (Cmd+\), fixing errors, dialect conversion,
-//   explaining queries & EXPLAIN plans, plain-language table filters.
-// - Local Ollama: fast console tab naming, save-query name suggestions, and inline ghost-text
-//   autocomplete while typing (tab naming falls back to Antigravity CLI if Ollama is off).
+// - An agent CLI (Claude Code `claude`, Codex `codex` or Antigravity `agy`): writing/changing SQL
+//   (Cmd+\), fixing errors, dialect conversion, explaining queries & EXPLAIN plans, plain-language
+//   table filters, and console tab / saved query naming (its own provider and model, e.g. haiku).
+// - Local Ollama: only inline ghost-text suggestions while typing (off by default).
 import type { CancellablePromise } from "@wailsio/runtime";
 import {
   aiApi, apiError, newId, onAiChunk,
   type AIChunk, type AICompleteResult, type AIFilterResult, type AIModel, type AISettings, type AISQLRequest, type AISQLResult, type AITaskRequest, type AITextResult,
 } from "@/api";
-import { DEFAULT_AI_MODEL, settings } from "@/lib/settings";
+import { AI_PROVIDERS, DEFAULT_AI_MODELS, DEFAULT_NAME_MODELS, settings, type AIProvider } from "@/lib/settings";
 import { kbd } from "@/lib/kbd";
 
-/** Antigravity CLI AI is enabled (main AI features: generate, fix, explain, convert, filter). */
+/** Display name of a provider ("Claude Code"). */
+export function providerLabel(p: AIProvider): string {
+  return AI_PROVIDERS.find((x) => x.v === p)?.l ?? p;
+}
+
+/** The model of the main AI features ("" = the CLI's default). */
+export function aiModel(): string {
+  return settings.aiModels[settings.aiProvider] ?? DEFAULT_AI_MODELS[settings.aiProvider];
+}
+
+/** Short description of the main AI for tooltips ("Claude Code (sonnet)"). */
+export function aiLabel(): string {
+  const m = aiModel();
+  return m ? `${providerLabel(settings.aiProvider)} (${m})` : providerLabel(settings.aiProvider);
+}
+
+/** AI is enabled (main AI features: generate, fix, explain, convert, filter). */
 export function aiReady(): boolean {
-  return settings.aiEnabled && !!(settings.aiModel || DEFAULT_AI_MODEL);
+  return settings.aiEnabled;
 }
 
-/** Local Ollama is switched on and a model is chosen (tab naming & inline autocomplete). */
-export function ollamaReady(): boolean {
-  return settings.ollamaEnabled && !!settings.ollamaModel;
+/** The provider used for naming, or null when naming with AI is off. */
+export function nameProvider(): AIProvider | null {
+  if (settings.nameProvider === "off") return null;
+  return settings.nameProvider || settings.aiProvider;
 }
 
-/** Tab / query naming is available (prefers local Ollama, falls back to Antigravity CLI). */
+/** Tab / query naming with AI is available. */
 export function aiNameReady(): boolean {
-  return ollamaReady() || aiReady();
+  return aiReady() && nameProvider() !== null;
 }
 
-/** Inline suggestions (ghost text) in the SQL console are on and local Ollama is ready. */
+/** Inline suggestions (ghost text) in the SQL console are on and an Ollama model is chosen. */
 export function aiInlineReady(): boolean {
-  return ollamaReady() && settings.aiInline;
+  return settings.aiInline && !!settings.ollamaModel;
 }
 
-/** Shown when an AI shortcut is used while Antigravity CLI AI is off. */
+/** Shown when an AI shortcut is used while AI is off. */
 export function aiOffMessage(): string {
-  return kbd("AI is off. Turn on Antigravity CLI in Settings (⌘,) → AI.");
+  return kbd("AI is off. Turn it on in Settings (⌘,) → AI.");
 }
 
 /** Keep-alive used while an interactive Ollama session is open: never shorter than 2 minutes. */
 const SESSION_KEEP_ALIVE = "2m";
 
-/** Antigravity CLI settings sent with main AI calls. */
-export function agySettings(): AISettings {
-  return {
-    provider: "agy",
-    baseUrl: "",
-    model: settings.aiModel || DEFAULT_AI_MODEL,
-    keepAlive: "",
-  };
+/** Settings sent with the main AI calls (the chosen agent CLI and model). */
+export function cliSettings(): AISettings {
+  return { provider: settings.aiProvider, baseUrl: "", model: aiModel(), keepAlive: "" };
 }
 
-/** Local Ollama settings sent with Ollama-backed calls (tab naming & inline autocomplete). */
-export function ollamaSettings(session = false): AISettings {
-  const keep = settings.ollamaKeepAlive;
-  return {
-    provider: "ollama",
-    baseUrl: settings.ollamaUrl,
-    model: settings.ollamaModel,
-    keepAlive: session && keep === "0" ? SESSION_KEEP_ALIVE : keep,
-  };
-}
-
-/** Settings used for NameQuery: local Ollama when configured, otherwise Antigravity CLI. */
+/** Settings for NameQuery: the naming provider and model (fast default when none is chosen). */
 function nameSettings(): AISettings {
-  return ollamaReady() ? ollamaSettings(false) : agySettings();
+  const p = nameProvider() ?? settings.aiProvider;
+  // a model only belongs to an explicitly chosen provider ("" follows the main provider)
+  const m = settings.nameProvider ? settings.nameModel : "";
+  return { provider: p, baseUrl: "", model: m || DEFAULT_NAME_MODELS[p], keepAlive: "" };
 }
 
-/** Models available through the Antigravity CLI (`agy models`). */
-export async function listAgyModels(): Promise<AIModel[]> {
-  return await aiApi.AgyModels();
+/** Local Ollama settings for inline suggestions. */
+function inlineSettings(): AISettings {
+  const keep = settings.ollamaKeepAlive;
+  return { provider: "ollama", baseUrl: settings.ollamaUrl, model: settings.ollamaModel, keepAlive: keep === "0" ? SESSION_KEEP_ALIVE : keep };
+}
+
+/** Models offered by an agent CLI. Rejects (not_connected) when the CLI is missing or fails. */
+export async function listCliModels(provider: AIProvider): Promise<AIModel[]> {
+  return await aiApi.CLIModels(provider);
 }
 
 /** Models installed in local Ollama. Rejects (not_connected) when Ollama is not running. */
@@ -75,30 +85,16 @@ export async function listOllamaModels(baseUrl = settings.ollamaUrl): Promise<AI
   return await aiApi.Models(baseUrl);
 }
 
-/** Picks the default Antigravity CLI model (prefers Hydrogen). */
-export function pickDefaultAgyModel(models: AIModel[]): string {
-  if (models.some((m) => m.name === DEFAULT_AI_MODEL)) return DEFAULT_AI_MODEL;
-  return (
-    models.find((m) => /hydrogen/i.test(m.name) || /hydrogen/i.test(m.label ?? ""))?.name ??
-    models[0]?.name ??
-    DEFAULT_AI_MODEL
-  );
-}
-
-/** Picks a sensible default Ollama model: prefers instruct / coder models (fast, follow the format). */
+/** Picks a sensible Ollama model for suggestions: prefers small coder models (fill in the middle). */
 export function pickDefaultOllamaModel(models: AIModel[]): string {
   const names = models.map((m) => m.name);
-  return names.find((n) => /instruct/i.test(n)) ?? names.find((n) => /coder/i.test(n)) ?? names[0] ?? "";
+  return names.find((n) => /coder/i.test(n)) ?? names.find((n) => /instruct/i.test(n)) ?? names[0] ?? "";
 }
 
 // ---- inline suggestions (local Ollama) -------------------------------------------------
-/** The Ollama model for inline suggestions: its own setting, else the Ollama model. */
+/** The Ollama model for inline suggestions. */
 export function inlineModel(): string {
-  return settings.aiInlineModel || settings.ollamaModel;
-}
-
-function inlineSettings(): AISettings {
-  return { ...ollamaSettings(true), model: inlineModel() };
+  return settings.ollamaModel;
 }
 
 let inlineWarmAt = 0;
@@ -156,14 +152,14 @@ function streamJob<T>(call: (requestId: string) => CancellablePromise<T>, onChun
 }
 
 /**
- * Writes (input.sql empty) or changes (input.sql set) one SQL statement via Antigravity CLI.
+ * Writes (input.sql empty) or changes (input.sql set) one SQL statement via the agent CLI.
  * onChunk gets the whole SQL so far while the model writes.
  */
 export function generateSql(input: SqlInput, onChunk?: (c: AIChunk) => void): AiJob {
   return streamJob(
     (requestId) =>
       aiApi.GenerateSQL({
-        ...agySettings(),
+        ...cliSettings(),
         requestId,
         connId: input.connId,
         schema: input.schema,
@@ -197,20 +193,20 @@ function taskRequest(input: TaskInput, requestId: string, cfg: AISettings): AITa
 type SqlTask = "FixSQL" | "ConvertSQL";
 type TextTask = "ExplainSQL" | "ExplainPlan" | "NameQuery";
 
-/** FixSQL / ConvertSQL via Antigravity CLI: streams SQL like generateSql. */
+/** FixSQL / ConvertSQL via the agent CLI: streams SQL like generateSql. */
 export function sqlTask(task: SqlTask, input: TaskInput, onChunk?: (c: AIChunk) => void): AiJob {
-  return streamJob((id) => aiApi[task](taskRequest(input, id, agySettings())), onChunk);
+  return streamJob((id) => aiApi[task](taskRequest(input, id, cliSettings())), onChunk);
 }
 
-/** ExplainSQL / ExplainPlan (Antigravity CLI, streamed) and NameQuery (Ollama preferred, fallback Antigravity CLI). */
+/** ExplainSQL / ExplainPlan (agent CLI, streamed) and NameQuery (the naming provider and model). */
 export function textTask(task: TextTask, input: TaskInput, onChunk?: (c: AIChunk) => void): AiJob<AITextResult> {
-  const cfg = task === "NameQuery" ? nameSettings() : agySettings();
+  const cfg = task === "NameQuery" ? nameSettings() : cliSettings();
   return streamJob((id) => aiApi[task](taskRequest(input, id, cfg)), onChunk);
 }
 
-/** WHERE (+ ORDER BY) for one table from a plain-language request via Antigravity CLI. */
+/** WHERE (+ ORDER BY) for one table from a plain-language request via the agent CLI. */
 export function filterTask(input: TaskInput): AiJob<AIFilterResult> {
-  return streamJob((id) => aiApi.FilterRows(taskRequest(input, id, agySettings())));
+  return streamJob((id) => aiApi.FilterRows(taskRequest(input, id, cliSettings())));
 }
 
 /** A failed AI call for display: the message and whether the fix is in Settings. */
@@ -220,7 +216,7 @@ export function aiError(e: unknown): { message: string; settings: boolean } | nu
   const settingsFix =
     err.code === "not_connected" ||
     err.code === "not_found" ||
-    (err.code === "invalid_argument" && /model|ollama url|antigravity/i.test(err.message));
+    (err.code === "invalid_argument" && /model|ollama url|antigravity|claude|codex/i.test(err.message));
   return { message: err.message || err.code, settings: settingsFix };
 }
 

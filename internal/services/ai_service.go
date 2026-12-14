@@ -23,7 +23,8 @@ func init() {
 	application.RegisterEvent[model.AIChunk](EventAIChunk)
 }
 
-// AIService runs AI features through the Antigravity CLI (`agy`) and local Ollama.
+// AIService runs AI features through an agent CLI (Antigravity `agy`, Claude Code `claude`,
+// Codex `codex`) and inline suggestions through local Ollama.
 type AIService struct {
 	c *Core
 
@@ -36,7 +37,25 @@ func NewAIService(c *Core) *AIService { return &AIService{c: c, caps: map[string
 // AgyModels lists the models available through the Antigravity CLI (`agy models`).
 // Rejects with not_connected when `agy` is missing or fails.
 func (s *AIService) AgyModels(ctx context.Context) ([]model.AIModel, error) {
-	list, err := ai.NewAgyClient().Models(ctx)
+	return s.CLIModels(ctx, ai.ProviderAgy)
+}
+
+// CLIModels lists the models of an agent CLI provider: "agy" (`agy models`), "claude"
+// (model aliases) or "codex" (`codex debug models`). Rejects with not_connected when
+// the CLI is missing or fails.
+func (s *AIService) CLIModels(ctx context.Context, provider string) ([]model.AIModel, error) {
+	var list []model.AIModel
+	var err error
+	switch provider {
+	case ai.ProviderAgy:
+		list, err = ai.NewAgyClient().Models(ctx)
+	case ai.ProviderClaude:
+		list, err = ai.NewClaudeClient().Models(ctx)
+	case ai.ProviderCodex:
+		list, err = ai.NewCodexClient().Models(ctx)
+	default:
+		err = model.Errf(model.ErrInvalid, "unknown AI provider %q", provider)
+	}
 	if err != nil {
 		return nil, wrap(err)
 	}
@@ -59,9 +78,9 @@ func (s *AIService) Models(ctx context.Context, baseURL string) ([]model.AIModel
 }
 
 // Warm loads the local Ollama model so it is ready before the user sends a request.
-// No-op for Antigravity CLI.
+// No-op for the agent CLIs.
 func (s *AIService) Warm(ctx context.Context, settings model.AISettings) error {
-	if settings.Provider == ai.ProviderAgy || settings.Model == "" {
+	if ai.IsCLIProvider(settings.Provider) || settings.Model == "" {
 		return nil
 	}
 	cl, err := ai.NewClient(settings.BaseURL)
@@ -77,9 +96,9 @@ func (s *AIService) Warm(ctx context.Context, settings model.AISettings) error {
 	return wrap(cl.SetKeepAlive(ctx, settings.Model, keep))
 }
 
-// Unload frees the local Ollama model's memory right away. No-op for Antigravity CLI.
+// Unload frees the local Ollama model's memory right away. No-op for the agent CLIs.
 func (s *AIService) Unload(ctx context.Context, settings model.AISettings) error {
-	if settings.Provider == ai.ProviderAgy || settings.Model == "" {
+	if ai.IsCLIProvider(settings.Provider) || settings.Model == "" {
 		return nil
 	}
 	cl, err := ai.NewClient(settings.BaseURL)
@@ -130,7 +149,7 @@ func (s *AIService) GenerateSQL(ctx context.Context, req model.AISQLRequest) (mo
 
 func pickOptionsFor(set model.AISettings, forceTables []string) ai.PickOptions {
 	opts := ai.DefaultPickOptions()
-	if set.Provider == ai.ProviderAgy {
+	if ai.IsCLIProvider(set.Provider) {
 		opts = ai.AgyPickOptions()
 	}
 	opts.ForceTables = forceTables
@@ -164,7 +183,7 @@ func (s *AIService) generateSQL(ctx context.Context, req model.AISQLRequest) (mo
 	opts := pickOptionsFor(req.AISettings, meta.ForceTables)
 	picked := ai.PickTablesWith(req.Prompt, req.SQL, editorCtx, infos, opts)
 	schemaText, names := ai.SchemaTextWith(picked, req.Prompt, opts)
-	allowNeedTables := req.Provider == ai.ProviderAgy && len(infos) > len(names)
+	allowNeedTables := ai.IsCLIProvider(req.Provider) && len(infos) > len(names)
 	msgs := ai.MessagesWith(p.Driver.Name(), req.Prompt, req.SQL, schemaText, len(infos), len(names), time.Now(), ai.PromptExtras{
 		Metadata:        meta.Text,
 		AllowNeedTables: allowNeedTables,
@@ -212,14 +231,14 @@ func (s *AIService) generateSQL(ctx context.Context, req model.AISQLRequest) (mo
 
 func effectiveModel(set model.AISettings) string {
 	m := strings.TrimSpace(set.Model)
-	if set.Provider == ai.ProviderAgy && m == "" {
-		return ai.DefaultAgyModel
+	if ai.IsCLIProvider(set.Provider) && m == "" {
+		return ai.DefaultModel(set.Provider)
 	}
 	return m
 }
 
 func checkModel(set model.AISettings) error {
-	if set.Provider == ai.ProviderAgy {
+	if ai.IsCLIProvider(set.Provider) {
 		return nil
 	}
 	if strings.TrimSpace(set.Model) == "" {
@@ -259,8 +278,15 @@ func (s *AIService) chat(ctx context.Context, set model.AISettings, msgs []ai.Me
 		return "", ai.ChatStats{}, err
 	}
 	mdl := effectiveModel(set)
-	if set.Provider == ai.ProviderAgy {
+	switch set.Provider {
+	case ai.ProviderAgy:
 		reply, err := ai.NewAgyClient().Chat(ctx, mdl, msgs, retry, onContent)
+		return reply, ai.ChatStats{}, wrap(err)
+	case ai.ProviderClaude:
+		reply, err := ai.NewClaudeClient().Chat(ctx, mdl, msgs, retry, onContent)
+		return reply, ai.ChatStats{}, wrap(err)
+	case ai.ProviderCodex:
+		reply, err := ai.NewCodexClient().Chat(ctx, mdl, msgs, retry, onContent)
 		return reply, ai.ChatStats{}, wrap(err)
 	}
 	cl, err := ai.NewClient(set.BaseURL)

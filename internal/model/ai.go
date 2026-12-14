@@ -1,17 +1,18 @@
 package model
 
-// AIModel is one available AI model (from Antigravity CLI or local Ollama).
+// AIModel is one available AI model (from an agent CLI or local Ollama).
 type AIModel struct {
 	Name          string `json:"name"`
-	Label         string `json:"label,omitempty"` // human-readable name (Antigravity CLI)
+	Label         string `json:"label,omitempty"` // human-readable name (agent CLIs)
 	SizeBytes     int64  `json:"sizeBytes"`
 	ParameterSize string `json:"parameterSize"` // e.g. "4.0B", "" unknown
 	Family        string `json:"family"`
 }
 
-// AISettings says which AI provider ("agy" or "ollama") and model to use.
+// AISettings says which AI provider and model to use.
 type AISettings struct {
-	// Provider: "agy" (Antigravity CLI) or "ollama" (local Ollama; "" = "ollama").
+	// Provider: "agy" (Antigravity CLI), "claude" (Claude Code CLI), "codex" (Codex CLI)
+	// or "ollama" (local Ollama; "" = "ollama").
 	Provider string `json:"provider"`
 	// BaseURL of the Ollama server (ollama only); "" = http://localhost:11434.
 	BaseURL string `json:"baseUrl"`
