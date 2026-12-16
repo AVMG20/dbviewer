@@ -297,6 +297,10 @@ impl Core {
     pub fn connections(&self, project_id: &str) -> Result<Vec<ConnectionConfig>> {
         self.store.connections(project_id)
     }
+    /// Connections per project id in one query; projects without any are left out.
+    pub fn connection_counts(&self) -> Result<std::collections::HashMap<String, usize>> {
+        self.store.connection_counts()
+    }
     pub fn get_connection(&self, id: &str) -> Result<ConnectionConfig> {
         self.store.connection(id)
     }
