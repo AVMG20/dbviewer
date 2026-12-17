@@ -306,6 +306,9 @@ pub struct DbApp {
     sidebar: Entity<Sidebar>,
     tabs: Vec<Tab>,
     active: Option<usize>,
+    /// Tab history (ids) for mouse back / forward across tabs, like a browser.
+    tab_back: Vec<String>,
+    tab_fwd: Vec<String>,
     project_id: String,
     restoring: bool,
     recent: Vec<TableRef>,
@@ -360,6 +363,8 @@ impl DbApp {
             sidebar,
             tabs: Vec::new(),
             active: None,
+            tab_back: Vec::new(),
+            tab_fwd: Vec::new(),
             project_id: String::new(),
             restoring: false,
             recent: Vec::new(),
@@ -415,6 +420,8 @@ impl DbApp {
         // Tabs of the previous project were saved on every change; drop them.
         self.tabs.clear();
         self.active = None;
+        self.tab_back.clear();
+        self.tab_fwd.clear();
         self.project_id = pid.clone();
         self.restoring = true;
         cx.notify();
@@ -560,6 +567,7 @@ impl DbApp {
                 let (c, s) = (conn_id.clone(), schema.clone());
                 self.sidebar.update(cx, |sb, cx| sb.reload_schema(&c, &s, cx));
             }
+            ViewEvent::NavOut { forward } => self.nav_tab(*forward, window, cx),
         }
     }
 
@@ -691,6 +699,19 @@ impl DbApp {
         if ix >= self.tabs.len() {
             return;
         }
+        // A new tab becomes current: the one we leave goes on the back stack.
+        if let Some(prev) = self.active.and_then(|a| self.tabs.get(a)).map(|t| t.spec.id.clone())
+            && prev != self.tabs[ix].spec.id
+        {
+            self.tab_back.retain(|id| *id != prev);
+            self.tab_back.push(prev);
+            self.tab_fwd.clear();
+        }
+        self.show_tab(ix, focus, window, cx);
+    }
+
+    /// Makes `ix` the active tab without touching the tab history.
+    fn show_tab(&mut self, ix: usize, focus: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(ix);
         if focus || !self.sidebar.read(cx).focus_handle(cx).contains_focused(window, cx) {
             let handle = self.tabs[ix].view.focus_handle(cx);
@@ -698,8 +719,40 @@ impl DbApp {
         }
         self.tab_scroll.scroll_to_item(ix);
         self.sync_active(window, cx);
+        self.sync_nav(cx);
         self.save_tabs(cx);
         cx.notify();
+    }
+
+    /// Mouse back / forward past a view's own history: the previous / next tab in the tab history.
+    fn nav_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_nav();
+        let (from, to) = if forward { (&mut self.tab_fwd, &mut self.tab_back) } else { (&mut self.tab_back, &mut self.tab_fwd) };
+        let Some(id) = from.pop() else { return };
+        let Some(ix) = self.tabs.iter().position(|t| t.spec.id == id) else { return };
+        if let Some(cur) = self.active.and_then(|a| self.tabs.get(a)) {
+            to.push(cur.spec.id.clone());
+        }
+        self.show_tab(ix, true, window, cx);
+    }
+
+    /// Drops closed tabs from the tab history.
+    fn prune_nav(&mut self) {
+        let tabs = &self.tabs;
+        let active = self.active.and_then(|a| tabs.get(a)).map(|t| t.spec.id.as_str());
+        for stack in [&mut self.tab_back, &mut self.tab_fwd] {
+            stack.retain(|id| Some(id.as_str()) != active && tabs.iter().any(|t| t.spec.id == *id));
+            stack.dedup();
+        }
+    }
+
+    /// Tells the active table view whether back / forward can leave it for another tab.
+    fn sync_nav(&mut self, cx: &mut Context<Self>) {
+        self.prune_nav();
+        let (back, fwd) = (!self.tab_back.is_empty(), !self.tab_fwd.is_empty());
+        if let Some(TabView::Table(v)) = self.active.and_then(|a| self.tabs.get(a)).map(|t| &t.view) {
+            v.update(cx, |v, cx| v.set_outer_nav(back, fwd, cx));
+        }
     }
 
     fn sync_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -755,6 +808,7 @@ impl DbApp {
             {
                 self.active = Some(a - 1);
             }
+            self.sync_nav(cx);
             self.save_tabs(cx);
             cx.notify();
         }
@@ -1469,6 +1523,9 @@ impl Render for DbApp {
             .text_size(u(14.))
             .on_drag_move(cx.listener(Self::resize_sidebar))
             .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| this.save_shell(cx)))
+            // Table views handle these themselves (their own history first); this covers the rest.
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| this.nav_tab(false, window, cx)))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| this.nav_tab(true, window, cx)))
             .child(self.render_title_bar(cx))
             .child(
                 h_flex().flex_1().min_h_0().w_full().children(sidebar).child(

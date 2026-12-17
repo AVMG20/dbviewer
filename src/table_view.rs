@@ -134,6 +134,8 @@ pub struct TableView {
     load_task: Option<Task<()>>,
     history: Vec<NavState>,
     hist_ix: usize,
+    /// The shell has a previous / next tab to go to past this tab's own history.
+    outer_nav: (bool, bool),
     popover: Option<FilterPopover>,
     record: Option<RecordPanel>,
     ai_busy: Option<String>,
@@ -227,6 +229,7 @@ impl TableView {
             load_task: None,
             history: Vec::new(),
             hist_ix: 0,
+            outer_nav: (false, false),
             popover: None,
             record: None,
             ai_busy: None,
@@ -425,8 +428,22 @@ impl TableView {
         cx.notify();
     }
 
+    /// Called by the shell: whether back / forward can leave this tab for another one.
+    pub fn set_outer_nav(&mut self, back: bool, forward: bool, cx: &mut Context<Self>) {
+        if self.outer_nav != (back, forward) {
+            self.outer_nav = (back, forward);
+            cx.notify();
+        }
+    }
+
     fn nav_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hist_ix == 0 || self.dirty {
+        if self.hist_ix == 0 {
+            if self.outer_nav.0 {
+                cx.emit(ViewEvent::NavOut { forward: false });
+            }
+            return;
+        }
+        if self.dirty {
             return;
         }
         self.record_history();
@@ -436,7 +453,13 @@ impl TableView {
     }
 
     fn nav_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.hist_ix + 1 >= self.history.len() || self.dirty {
+        if self.hist_ix + 1 >= self.history.len() {
+            if self.outer_nav.1 {
+                cx.emit(ViewEvent::NavOut { forward: true });
+            }
+            return;
+        }
+        if self.dirty {
             return;
         }
         self.record_history();
@@ -1080,8 +1103,8 @@ impl TableView {
         let theme = cx.theme();
         let border = theme.border;
         let muted = theme.muted_foreground;
-        let can_back = self.hist_ix > 0;
-        let can_fwd = self.hist_ix + 1 < self.history.len();
+        let can_back = self.hist_ix > 0 || self.outer_nav.0;
+        let can_fwd = self.hist_ix + 1 < self.history.len() || self.outer_nav.1;
         let label = |t: &'static str| div().flex_none().text_size(u(12.5)).font_weight(FontWeight::MEDIUM).text_color(muted).child(t);
         let field = |el: AnyElement| {
             h_flex()
@@ -1153,6 +1176,11 @@ impl TableView {
             .border_b_1()
             .border_color(border)
             .child(
+                data_ui::icon_button("refresh", DIcon::Refresh, "Refresh (⌘R)")
+                    .loading(self.loading && self.result.is_some())
+                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+            )
+            .child(
                 data_ui::icon_button("nav-back", DIcon::ArrowLeft, "Back (⌘[)")
                     .disabled(!can_back)
                     .on_click(cx.listener(|this, _, window, cx| this.nav_back(window, cx))),
@@ -1164,11 +1192,6 @@ impl TableView {
             )
             .child(where_field)
             .child(order_field)
-            .child(
-                data_ui::icon_button("refresh", DIcon::Refresh, "Refresh (⌘R)")
-                    .loading(self.loading && self.result.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
-            )
             .into_any_element()
     }
 
@@ -1708,8 +1731,15 @@ impl Render for TableView {
             }))
             .on_action(cx.listener(|this, _: &ToggleRecord, window, cx| this.toggle_record(window, cx)))
             .on_action(cx.listener(|this, _: &ExportData, window, cx| this.export(window, cx)))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| this.nav_back(window, cx)))
-            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| this.nav_forward(window, cx)))
+            // Handled here (incl. leaving the tab via NavOut), so the shell's handler must not run too.
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.nav_back(window, cx);
+            }))
+            .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| {
+                cx.stop_propagation();
+                this.nav_forward(window, cx);
+            }))
             .child(toolbar)
             .children(chips)
             .when_some(error, |el, e| el.child(div().p_2().child(data_ui::error_box(e, cx))))

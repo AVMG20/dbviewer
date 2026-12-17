@@ -23,4 +23,7 @@ pub enum ViewEvent {
     OpenConsole { conn_id: String, schema: String, sql: Option<String> },
     /// The connection's schema changed (DDL ran): the sidebar should reload its tables.
     SchemaChanged { conn_id: String, schema: String },
+    /// Back / forward ran past the view's own history: the shell goes to the previous / next
+    /// tab in its tab history.
+    NavOut { forward: bool },
 }
