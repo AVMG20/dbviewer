@@ -237,7 +237,6 @@ impl ConsoleView {
         } else {
             String::new()
         };
-        let sql = s.sql.clone();
         let sql2 = s.sql.clone();
         let sql3 = s.sql.clone();
         let sql4 = s.sql.clone();
