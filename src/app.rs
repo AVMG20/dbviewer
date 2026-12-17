@@ -552,13 +552,30 @@ impl DbApp {
                 self.open_table_filtered(table.clone(), where_clause.clone(), order_by.clone(), window, cx)
             }
             ViewEvent::OpenResult { conn_id, schema, sql, result } => {
-                let spec = TabSpec { kind: "result".into(), conn_id: conn_id.clone(), schema: schema.clone(), sql: sql.clone(), ..Default::default() };
+                // The same query already open in a tab: show the new rows there instead of a new tab.
+                let existing = self.tabs.iter().position(|t| {
+                    t.spec.kind == "result" && t.spec.conn_id == *conn_id && t.spec.schema == *schema && t.spec.sql.trim() == sql.trim()
+                });
+                let spec = match existing {
+                    Some(ix) => self.tabs[ix].spec.clone(),
+                    None => TabSpec { kind: "result".into(), conn_id: conn_id.clone(), schema: schema.clone(), sql: sql.clone(), ..Default::default() },
+                };
                 let id = spec.id.clone();
                 let (c, s, q, r) = (conn_id.clone(), schema.clone(), sql.clone(), (**result).clone());
                 let view = cx.new(|cx| ResultView::new(c, s, q, Some(r), window, cx));
                 let sub = cx.subscribe_in(&view, window, move |this, _, ev: &ViewEvent, window, cx| this.on_view_event(&id, ev, window, cx));
-                let ix = self.active.map(|a| a + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
-                self.tabs.insert(ix, Tab { spec, view: TabView::Result(view), _sub: sub });
+                let tab = Tab { spec, view: TabView::Result(view), _sub: sub };
+                let ix = match existing {
+                    Some(ix) => {
+                        self.tabs[ix] = tab;
+                        ix
+                    }
+                    None => {
+                        let ix = self.active.map(|a| a + 1).unwrap_or(self.tabs.len()).min(self.tabs.len());
+                        self.tabs.insert(ix, tab);
+                        ix
+                    }
+                };
                 self.activate(ix, window, cx);
             }
             ViewEvent::OpenStructure(t) => self.open_structure(t.clone(), window, cx),
