@@ -941,8 +941,10 @@ impl ConsoleView {
                                 }
                             }))
                             .child(
+                                // the editor insets its text ~8px itself; 4 lines it up with the icon below
                                 div()
-                                    .px(u(12.))
+                                    .pl(u(4.))
+                                    .pr(u(12.))
                                     .pt(u(12.))
                                     .pb(u(4.))
                                     .text_size(u(14.))
