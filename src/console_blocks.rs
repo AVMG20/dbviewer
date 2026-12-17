@@ -272,7 +272,7 @@ impl ConsoleView {
                     .when(!running, |el| {
                         el.child(
                             data_ui::icon_button(("rerun", id as usize), DIcon::Play, "Run again")
-                                .on_click(cx.listener(move |this, _, window, cx| this.run_sql(sql.clone(), Origin::User, window, cx))),
+                                .on_click(cx.listener(move |this, _, window, cx| this.rerun_sql(id, window, cx))),
                         )
                         .child(
                             data_ui::icon_button(("edit-sql", id as usize), DIcon::Pen, "Edit in composer")

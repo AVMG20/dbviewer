@@ -766,23 +766,57 @@ impl ConsoleView {
         self.do_run_sql(sql, Origin::User, true, window, cx);
     }
 
+    /// "Run again" on a SQL block: re-runs its statement in place (confirming risky writes).
+    pub(crate) fn rerun_sql(&mut self, id: BlockId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = self.sql_mut(id).map(|s| s.sql.clone()) else { return };
+        if let Some(msg) = self.risk_message(&sql) {
+            let weak = cx.entity().downgrade();
+            data_dialogs::confirm_sql("Run this statement?", msg, sql, true, window, cx, move |window, cx| {
+                weak.update(cx, |this, cx| this.start_sql(Some(id), window, cx)).ok();
+            });
+            return;
+        }
+        self.start_sql(Some(id), window, cx);
+    }
+
     fn do_run_sql(&mut self, sql: String, origin: Origin, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.running.is_some() {
             return;
         }
-        let query_id = uuid::Uuid::new_v4().to_string();
         let id = self.push(BlockKind::Sql(SqlBlock {
-            sql: sql.clone(),
+            sql,
             origin,
             explain,
             state: RunState::Running,
-            query_id: query_id.clone(),
-            started: Some(Instant::now()),
+            query_id: String::new(),
+            started: None,
             results: Vec::new(),
             error: String::new(),
             saved_summary: String::new(),
             collapsed: false,
         }));
+        self.start_sql(Some(id), window, cx);
+    }
+
+    /// Runs the SQL block `id`, replacing its previous results.
+    fn start_sql(&mut self, id: Option<BlockId>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = id else { return };
+        if self.running.is_some() {
+            return;
+        }
+        let query_id = uuid::Uuid::new_v4().to_string();
+        let Some((sql, explain)) = self.sql_mut(id).map(|s| {
+            s.state = RunState::Running;
+            s.query_id = query_id.clone();
+            s.started = Some(Instant::now());
+            s.results.clear();
+            s.error.clear();
+            s.saved_summary.clear();
+            s.collapsed = false;
+            (s.sql.clone(), s.explain)
+        }) else {
+            return;
+        };
         self.running = Some(Running::Sql { block: id, query_id: query_id.clone() });
         // persisted right away (as "Interrupted") so quitting mid-run keeps the statement
         self.save_thread(cx);
