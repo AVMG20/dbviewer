@@ -2350,6 +2350,7 @@ impl DataGrid {
             v => format!("{} chars", v.as_display().map(|s| s.chars().count()).unwrap_or(0)).into(),
         };
         let nullable = col.nullable;
+        let focus_ed = editor.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let editor = editor.clone();
             let weak = weak.clone();
@@ -2427,6 +2428,8 @@ impl DataGrid {
             d = d.footer(footer);
             d
         });
+        // Focus the editor so Escape reaches the dialog instead of the grid behind it.
+        focus_ed.update(cx, |e, cx| e.focus(window, cx));
     }
 
     // ---- context menu --------------------------------------------------------------------
