@@ -349,7 +349,8 @@ impl DataGrid {
     // ---- data ----------------------------------------------------------------------------
 
     /// Replaces the data. Staged edits are dropped. `keep_view` keeps scroll + selection
-    /// (refresh); otherwise they reset.
+    /// (refresh); otherwise the view goes back to the top, keeping the horizontal scroll
+    /// when the columns are unchanged.
     pub fn set_data(&mut self, columns: Vec<GridColumn>, rows: Vec<Vec<Value>>, keep_view: bool, cx: &mut Context<Self>) {
         let same_cols = self.columns.len() == columns.len()
             && self.columns.iter().zip(&columns).all(|(a, b)| a.name == b.name);
@@ -381,9 +382,15 @@ impl DataGrid {
         self.undo.clear();
         self.redo.clear();
         self.editor = None;
-        if !keep_view || !same_cols {
+        if !same_cols {
             self.scroll = Point::default();
             self.sel = Selection::default();
+        } else if !keep_view {
+            // Same columns (sort, filter, paging): back to the top, but keep the horizontal
+            // position so the column you were looking at stays in view.
+            self.scroll.y = px(0.);
+            self.sel = Selection::default();
+            self.clamp_scroll();
         } else {
             self.clamp_selection();
             self.clamp_scroll();
