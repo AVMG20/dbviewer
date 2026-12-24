@@ -81,6 +81,7 @@ pub(crate) fn clean_message(msg: &str) -> String {
         ("failed to fill whole buffer", "the server closed the connection"),
         ("unexpected end of file", "the server closed the connection"),
         ("unexpected eof", "the server closed the connection"),
+        ("bytes remaining on stream", "the server closed the connection"),
         ("server disconnected", "the server closed the connection"),
         ("database is locked", "the database file is locked by another program; try again in a moment"),
         ("file is not a database", "this file is not an SQLite database (or it is encrypted)"),
@@ -166,6 +167,7 @@ mod tests {
         );
         assert!(super::tls_message("The validity period in the certificate exceeds the maximum allowed.").contains("“require”"));
         assert_eq!(clean_message("Broken pipe (os error 32)"), "the connection to the server was lost (broken pipe)");
+        assert_eq!(clean_message("error communicating with the server: bytes remaining on stream"), "the server closed the connection");
         assert_eq!(clean_message("server disconnected"), "the server closed the connection");
         assert_eq!(clean_message("Table 'x' doesn't exist (MySQL error 1146)"), "Table 'x' doesn't exist (MySQL error 1146)");
     }

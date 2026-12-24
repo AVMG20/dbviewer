@@ -79,6 +79,19 @@ fn tls_for(mode: &str) -> Result<(Tls, ::postgres::config::SslMode)> {
     })
 }
 
+/// Whether a MySQL / MariaDB server answers at this address. MySQL speaks first (a greeting packet:
+/// 3 bytes length, sequence 0, then protocol version 10 or an error packet), PostgreSQL waits for
+/// the client, so nothing is sent.
+fn is_mysql_server(host: &str, port: u16) -> bool {
+    use std::io::Read;
+    use std::net::{TcpStream, ToSocketAddrs};
+    let timeout = std::time::Duration::from_secs(3);
+    let Ok(addrs) = (host, port).to_socket_addrs() else { return false };
+    let Some(mut s) = addrs.into_iter().find_map(|a| TcpStream::connect_timeout(&a, timeout).ok()) else { return false };
+    let mut head = [0u8; 5];
+    s.set_read_timeout(Some(timeout)).is_ok() && s.read_exact(&mut head).is_ok() && head[2..4] == [0, 0] && matches!(head[4], 0x0a | 0xff)
+}
+
 impl PgConn {
     pub fn connect(cfg: &ConnectionConfig, password: &str, read_only: bool, tunnel_port: Option<u16>) -> Result<PgConn> {
         let mut c = ::postgres::Config::new();
@@ -140,6 +153,16 @@ impl PgConn {
                 return Error::from(e);
             }
             let text = pg_error_text(&e);
+            let tcp = match tunnel_port {
+                Some(p) => Some(("127.0.0.1", p)),
+                None if !cfg.socket.is_empty() => None,
+                None if cfg.host.is_empty() => Some(("127.0.0.1", port)),
+                None => Some((cfg.host.trim_matches(['[', ']']), port)),
+            };
+            let connected = !text.starts_with("error connecting to server") && !text.contains("timed out");
+            if connected && tcp.is_some_and(|(h, p)| is_mysql_server(h, p)) {
+                return err(ErrorCode::Db, "This is a MySQL / MariaDB server, but the connection is set to PostgreSQL. Change the driver to MySQL.");
+            }
             let target = match tunnel_port {
                 Some(_) => "the SSH tunnel".to_string(),
                 None if !cfg.socket.is_empty() => cfg.socket.clone(),
@@ -1287,6 +1310,34 @@ WHERE a.attrelid = $1::int8::oid AND a.attnum > 0 AND NOT a.attisdropped AND col
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Connects to a fake server that sends `greeting`, reads a bit and hangs up.
+    fn connect_error(greeting: &'static [u8], ssl_mode: &str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let mut s = s.unwrap();
+                let _ = s.write_all(greeting);
+                let _ = s.set_read_timeout(Some(std::time::Duration::from_millis(200)));
+                while s.read(&mut [0; 1024]).is_ok_and(|n| n > 0) {}
+            }
+        });
+        let cfg = ConnectionConfig { driver: Driver::Postgres, user: "u".into(), ssl_mode: ssl_mode.into(), ..Default::default() };
+        PgConn::connect(&cfg, "", false, Some(port)).err().unwrap().message
+    }
+
+    #[test]
+    fn names_a_mysql_server() {
+        for mode in ["", "disable", "require"] {
+            let m = connect_error(b"\x4a\0\0\0\x0a8.0.36\0\x01\0\0\0abcdefgh\0", mode);
+            assert!(m.contains("MySQL / MariaDB server"), "{mode}: {m}");
+        }
+        // cut off in the middle of a reply, not MySQL
+        let m = connect_error(b"NR\0\0\0\x08", "");
+        assert!(m.contains("the server closed the connection"), "{m}");
+    }
 
     #[test]
     fn array_lower_bounds() {
