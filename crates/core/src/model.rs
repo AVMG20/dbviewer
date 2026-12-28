@@ -219,6 +219,8 @@ pub struct Settings {
     pub null_style: String,
     /// "iso" | "local"
     pub date_style: String,
+    /// Reopen with the last window and pane sizes.
+    pub remember_layout: bool,
     /// AI features (console prompts, filters, fix/explain).
     pub ai_enabled: bool,
     pub ai_model: String,
@@ -279,6 +281,7 @@ impl Default for Settings {
             page_size: 500,
             null_style: "NULL".into(),
             date_style: "iso".into(),
+            remember_layout: true,
             ai_enabled: true,
             ai_model: String::new(),
             ollama_enabled: false,

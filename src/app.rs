@@ -4,6 +4,7 @@
 use crate::actions::*;
 use crate::assets::Lucide;
 use crate::console_view::ConsoleView;
+use crate::layout::{self, Pane};
 use crate::result_view::ResultView;
 use crate::palette::{CommandPalette, PaletteEvent, PaletteItem};
 use crate::project_switcher::{ProjectSwitcher, SwitcherEvent};
@@ -26,13 +27,8 @@ use gpui_component::popover::Popover;
 use gpui_component::{Icon, IconName, TitleBar, WindowExt as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
-const SIDEBAR_DEFAULT: f32 = 260.;
-const SIDEBAR_MIN: f32 = 180.;
-const SIDEBAR_MAX: f32 = 560.;
 const MAX_RECENT: usize = 20;
 
-const KEY_SHELL: &str = "rs:shell";
-const KEY_WINDOW: &str = "rs:window";
 fn key_tabs(pid: &str) -> String {
     format!("rs:tabs:{pid}")
 }
@@ -69,10 +65,10 @@ pub fn init(cx: &mut App) {
         let last = this.tabs.len().saturating_sub(1);
         this.activate(last, w, cx)
     });
-    route::<ToggleSidebar>(cx, |this, _, cx| this.toggle_sidebar(cx));
+    route::<ToggleSidebar>(cx, |_, _, cx| layout::toggle(Pane::Sidebar, cx));
     route::<FocusSidebar>(cx, |this, w, cx| {
-        if !this.sidebar_visible {
-            this.toggle_sidebar(cx);
+        if !layout::visible(Pane::Sidebar, cx) {
+            layout::toggle(Pane::Sidebar, cx);
         }
         this.sidebar.update(cx, |s, cx| s.focus(w, cx));
     });
@@ -98,58 +94,6 @@ fn route<A: Action>(cx: &mut App, f: fn(&mut DbApp, &mut Window, &mut Context<Db
                 .ok();
         });
     });
-}
-
-// ------------------------------------------------------------------------------ window state
-
-#[derive(Serialize, Deserialize)]
-struct SavedWindow {
-    state: String,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-}
-
-/// The window bounds saved on the last quit (None when missing or off-screen).
-pub fn restore_window_bounds(cx: &App) -> Option<WindowBounds> {
-    let saved: SavedWindow = serde_json::from_str(&state::ui_get(cx, KEY_WINDOW)?).ok()?;
-    if saved.w < 400. || saved.h < 300. {
-        return None;
-    }
-    let bounds = Bounds::new(point(px(saved.x), px(saved.y)), size(px(saved.w), px(saved.h)));
-    // a few pixels on a screen is not "visible": require a usable piece of the window
-    let visible = cx.displays().iter().any(|d| {
-        let i = d.bounds().intersect(&bounds);
-        i.size.width >= px(200.) && i.size.height >= px(100.)
-    });
-    if !visible {
-        return None;
-    }
-    Some(match saved.state.as_str() {
-        "maximized" => WindowBounds::Maximized(bounds),
-        "fullscreen" => WindowBounds::Fullscreen(bounds),
-        _ => WindowBounds::Windowed(bounds),
-    })
-}
-
-fn save_window_bounds(core: &dbviewer_core::Core, bounds: WindowBounds) {
-    let (state, b) = match bounds {
-        WindowBounds::Windowed(b) => ("windowed", b),
-        WindowBounds::Maximized(b) => ("maximized", b),
-        WindowBounds::Fullscreen(b) => ("fullscreen", b),
-    };
-    let saved = SavedWindow { state: state.into(), x: b.origin.x.into(), y: b.origin.y.into(), w: b.size.width.into(), h: b.size.height.into() };
-    if let Ok(json) = serde_json::to_string(&saved) {
-        let _ = state::guard(|| core.set_ui_state(KEY_WINDOW, &json));
-    }
-}
-
-#[derive(Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase", default)]
-struct ShellState {
-    sidebar_width: f32,
-    sidebar_hidden: bool,
 }
 
 /// "~/Library/Application Support/dbviewer" style label of the data dir.
@@ -262,10 +206,6 @@ enum CloseMany {
     All,
 }
 
-/// Drag payload for the sidebar resize handle.
-#[derive(Clone)]
-struct SidebarResize;
-
 /// Drag payload for reordering tabs.
 #[derive(Clone)]
 struct DraggedTab {
@@ -312,11 +252,10 @@ pub struct DbApp {
     project_id: String,
     restoring: bool,
     recent: Vec<TableRef>,
-    sidebar_visible: bool,
-    sidebar_width: Pixels,
     palette: Option<(Entity<CommandPalette>, Subscription)>,
     switcher: Option<(Entity<ProjectSwitcher>, Subscription)>,
-    last_bounds: Option<WindowBounds>,
+    /// Pending write of the window bounds.
+    save_bounds: Option<Task<()>>,
     focus_handle: FocusHandle,
     tab_scroll: ScrollHandle,
     _subs: Vec<Subscription>,
@@ -326,24 +265,25 @@ impl DbApp {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(Shell(cx.entity().downgrade()));
         let sidebar = cx.new(|cx| Sidebar::new(window, cx));
-        let shell: ShellState = state::ui_get(cx, KEY_SHELL).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-        let width = if shell.sidebar_width > 0. { shell.sidebar_width.clamp(SIDEBAR_MIN, SIDEBAR_MAX) } else { SIDEBAR_DEFAULT };
 
         let ws = shell_workspace::ws(cx);
         let subs = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar_event),
             cx.subscribe_in(&ws, window, Self::on_ws_event),
-            cx.observe_window_bounds(window, |this, window, _| this.last_bounds = Some(window.window_bounds())),
+            // saved while moving and resizing (with a delay): a crash keeps them too
+            cx.observe_window_bounds(window, |this, window, cx| {
+                this.save_bounds = Some(cx.spawn_in(window, async move |_, cx| {
+                    cx.background_executor().timer(std::time::Duration::from_millis(500)).await;
+                    cx.update(|window, cx| layout::save_window(window, cx)).ok();
+                }));
+            }),
             cx.observe_window_appearance(window, |_, _, cx| {
                 if state::settings(cx).theme == "system" {
                     crate::theme::apply(cx);
                 }
             }),
             cx.on_app_quit(|this, cx| {
-                let core = state::core(cx);
-                if let Some(b) = this.last_bounds {
-                    save_window_bounds(&core, b);
-                }
+                layout::save(cx);
                 this.save_tabs(cx);
                 state::flush_writes();
                 async {}
@@ -353,7 +293,8 @@ impl DbApp {
         // the quit hook above may never run: save the bounds and tabs while the window exists.
         let weak = cx.entity().downgrade();
         window.on_window_should_close(cx, move |window, cx| {
-            save_window_bounds(&state::core(cx), window.window_bounds());
+            layout::save_window(window, cx);
+            layout::save(cx);
             weak.update(cx, |this, cx| this.save_tabs(cx)).ok();
             state::flush_writes();
             true
@@ -368,11 +309,9 @@ impl DbApp {
             project_id: String::new(),
             restoring: false,
             recent: Vec::new(),
-            sidebar_visible: !shell.sidebar_hidden,
-            sidebar_width: px(width),
             palette: None,
             switcher: None,
-            last_bounds: Some(window.window_bounds()),
+            save_bounds: None,
             focus_handle: cx.focus_handle(),
             tab_scroll: ScrollHandle::new(),
             _subs: subs,
@@ -384,13 +323,6 @@ impl DbApp {
         #[cfg(any(debug_assertions, feature = "screenshot"))]
         dbg_harness(cx.entity().downgrade(), window, cx); // DBG-HARNESS (dev builds only)
         this
-    }
-
-    fn save_shell(&self, cx: &App) {
-        let s = ShellState { sidebar_width: f32::from(self.sidebar_width).round(), sidebar_hidden: !self.sidebar_visible };
-        if let Ok(json) = serde_json::to_string(&s) {
-            state::ui_set(cx, KEY_SHELL, json);
-        }
     }
 
     // -------------------------------------------------------------- project / persistence
@@ -922,20 +854,6 @@ impl DbApp {
         }
     }
 
-    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
-        self.sidebar_visible = !self.sidebar_visible;
-        self.save_shell(cx);
-        cx.notify();
-    }
-
-    fn resize_sidebar(&mut self, event: &DragMoveEvent<SidebarResize>, _window: &mut Window, cx: &mut Context<Self>) {
-        let width = (event.event.position.x - event.bounds.left()).clamp(px(SIDEBAR_MIN), px(SIDEBAR_MAX));
-        if width != self.sidebar_width {
-            self.sidebar_width = width;
-            cx.notify();
-        }
-    }
-
     // -------------------------------------------------------------- projects
 
     fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1120,8 +1038,8 @@ impl DbApp {
                 }
             }
             PaletteItem::Connection(id) => {
-                if !self.sidebar_visible {
-                    self.toggle_sidebar(cx);
+                if !layout::visible(Pane::Sidebar, cx) {
+                    layout::toggle(Pane::Sidebar, cx);
                 }
                 self.sidebar.update(cx, |s, cx| s.reveal_connection(&id, window, cx));
             }
@@ -1206,9 +1124,9 @@ impl DbApp {
                     .gap(u(4.))
                     .min_w_0()
                     .child(
-                        icon_button("toggle-sidebar", Icon::new(if self.sidebar_visible { IconName::PanelLeftClose } else { IconName::PanelLeftOpen }))
+                        icon_button("toggle-sidebar", Icon::new(if layout::visible(Pane::Sidebar, cx) { IconName::PanelLeftClose } else { IconName::PanelLeftOpen }))
                             .tooltip("Toggle sidebar (⌘B)")
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx))),
+                            .on_click(cx.listener(|_, _, _, cx| layout::toggle(Pane::Sidebar, cx))),
                     )
                     .child(project_button)
                     .when(n > 0, |el| el.child(div().px(u(2.)).text_size(u(14.)).text_color(c.placeholder).child("/")))
@@ -1493,41 +1411,16 @@ impl Focusable for DbApp {
 }
 
 impl Render for DbApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = ui(cx);
         let content: AnyElement = match self.active.and_then(|ix| self.tabs.get(ix)) {
             Some(tab) => tab.view.element(),
             None => self.render_empty(cx).into_any_element(),
         };
-        let sidebar = self.sidebar_visible.then(|| {
-            div()
-                .relative()
-                .h_full()
-                .w(self.sidebar_width)
-                .flex_none()
-                .border_r_1()
-                .border_color(c.border)
-                .child(self.sidebar.clone())
-                .child(
-                    div()
-                        .id("sidebar-resize")
-                        .absolute()
-                        .top_0()
-                        .bottom_0()
-                        .right(px(-3.))
-                        .w(px(6.))
-                        .cursor_col_resize()
-                        .hover(move |s| s.bg(c.accent_soft))
-                        .on_drag(SidebarResize, |_, _, _, cx| cx.new(|_| EmptyView))
-                        .on_click(cx.listener(|this, ev: &ClickEvent, _, cx| {
-                            if ev.click_count() == 2 {
-                                this.sidebar_width = px(SIDEBAR_DEFAULT);
-                                this.save_shell(cx);
-                                cx.notify();
-                            }
-                        })),
-                )
+        let sidebar = layout::visible(Pane::Sidebar, cx).then(|| {
+            div().h_full().w(layout::size_of(Pane::Sidebar, window, cx)).min_w(Pane::Sidebar.min()).child(self.sidebar.clone())
         });
+        let divider = sidebar.is_some().then(|| layout::divider(Pane::Sidebar));
 
         v_flex()
             .id("dbviewer")
@@ -1538,20 +1431,20 @@ impl Render for DbApp {
             .bg(c.bg)
             .text_color(c.text)
             .text_size(u(14.))
-            .on_drag_move(cx.listener(Self::resize_sidebar))
-            .on_drop(cx.listener(|this, _: &SidebarResize, _, cx| this.save_shell(cx)))
             // Table views handle these themselves (their own history first); this covers the rest.
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| this.nav_tab(false, window, cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| this.nav_tab(true, window, cx)))
             .child(self.render_title_bar(cx))
             .child(
-                h_flex().flex_1().min_h_0().w_full().children(sidebar).child(
+                h_flex().flex_1().min_h_0().w_full().on_drag_move(layout::drag_listener(Pane::Sidebar)).children(sidebar).child(
                     v_flex()
+                        .relative()
                         .flex_1()
-                        .min_w_0()
+                        .min_w(layout::MIN_CONTENT)
                         .h_full()
                         .when(!self.tabs.is_empty(), |el| el.child(self.render_tab_bar(cx)))
-                        .child(div().flex_1().min_h_0().w_full().child(content)),
+                        .child(div().flex_1().min_h_0().w_full().child(content))
+                        .children(divider),
                 ),
             )
             .child(self.render_status_bar(cx))
@@ -1643,6 +1536,13 @@ impl DbApp {
                 state::update_settings(cx, |s| s.theme = t);
             }
             "width" => window.resize(size(px(arg.parse().unwrap_or(860.)), px(760.))),
+            "key" => {
+                if let Ok(ks) = Keystroke::parse(Box::leak(arg.to_string().into_boxed_str())) {
+                    window.defer(cx, |window, cx| {
+                        window.dispatch_keystroke(ks, cx);
+                    });
+                }
+            }
             "closepalette" => self.dismiss_palette(window, cx),
             "switcher" => {
                 self.open_switcher(window, cx);

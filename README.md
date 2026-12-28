@@ -25,7 +25,7 @@
 - **Foreign keys**: Cmd/Ctrl-click a value to open the referenced row; mouse back/forward to return
 - **Copy as** TSV, CSV, JSON, SQL INSERT or Markdown; paste TSV/CSV from a spreadsheet
 - **Connections** over TCP, Unix socket or SSH tunnel (agent, `~/.ssh/config`, default keys); paste a connection URL or Laravel `.env` to fill the form
-- **Settings** (Cmd/Ctrl+,): theme, zoom, row height, page size, NULL and date display; all shortcuts under Cmd/Ctrl+/
+- **Settings** (Cmd/Ctrl+,): theme, zoom, row height, page size, NULL and date display, window and pane sizes (remembered over restarts); all shortcuts under Cmd/Ctrl+/
 
 ## Install
 

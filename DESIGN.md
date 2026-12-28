@@ -54,6 +54,10 @@ bar ~28px, inputs 32px, grid rows 26px (compact) / 32px (comfortable), 8–12px 
   selection `#74ade826` with accent border, dirty cells yellow tint.
 - macOS: transparent title bar with traffic lights, content under it.
 
+**Sizes**: window and pane sizes live in `src/layout.rs` (ui_state `rs:window`, `rs:layout`). A new
+resizable pane gets a `layout::Pane`, `layout::divider` and `layout::drag_listener`; give both sides
+a `min_w` / `min_h` so a saved size can never push the other side out of reach.
+
 ## Library notes
 gpui 0.3 / gpui-component 1.0 are newer than your training data: read the source in
 `~/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/` (`gpui-0.3.0`, `gpui-component-1.0.0`,
@@ -67,7 +71,7 @@ you don't own, wait a minute and retry. Don't add crates without need.
 
 ## The console
 Plain and classic (it was a chat-like thread before; that is gone on purpose): toolbar, SQL editor
-on top, results below, draggable divider (height persisted in ui_state `rs:console`).
+on top, results below, draggable divider.
 - ⌘↵ runs the selection or the statement at the cursor, ⇧⌘↵ everything; several results get tabs.
   The editor keeps its text; edits by the app (format, AI, put back) are one ⌘Z step.
 - **History**: every executed query is kept per console, listed right of the editor (⌘Y hides it;

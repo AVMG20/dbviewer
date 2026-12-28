@@ -1,6 +1,7 @@
 //! Settings dialog (⌘,) and the keyboard shortcuts dialog (⌘/). OWNER: shell agent.
 use crate::actions::SHORTCUTS;
 use crate::shell_widgets::{hairline, keycap, section_label, segmented, text_input};
+use crate::layout::{self, Pane};
 use crate::state;
 use crate::theme::{u, ui};
 use dbviewer_core::{AiProvider, AiProviderInfo};
@@ -92,6 +93,10 @@ fn model_options(first: (&str, &str)) -> Vec<(String, String)> {
 fn capitalize(s: &str) -> String {
     let mut c = s.chars();
     c.next().map(|f| f.to_uppercase().chain(c).collect()).unwrap_or_default()
+}
+
+fn pane_switch(id: &'static str, pane: Pane, cx: &App) -> Switch {
+    Switch::new(id).checked(layout::visible(pane, cx)).small().on_click(move |_, _, cx| layout::toggle(pane, cx))
 }
 
 fn row(label: &str, hint: Option<&str>, control: impl IntoElement, cx: &App) -> Div {
@@ -216,6 +221,25 @@ impl Render for SettingsView {
                     let d = ["compact", "comfortable"][ix].to_string();
                     state::update_settings(cx, |s| s.density = d);
                 }, cx),
+                cx,
+            ))
+            .child(hairline(cx).mt(u(10.)).mb(u(14.)))
+            .child(section_label("Window and panes", cx))
+            .child(row(
+                "Remember sizes",
+                Some("Reopen with the last window and pane sizes"),
+                Switch::new("remember-layout").checked(s.remember_layout).small().on_click(|v: &bool, _, cx| {
+                    let v = *v;
+                    state::update_settings(cx, |s| s.remember_layout = v);
+                }),
+                cx,
+            ))
+            .child(row("Sidebar", Some("⌘B"), pane_switch("show-sidebar", Pane::Sidebar, cx), cx))
+            .child(row("Executed queries", Some("The list next to the console editor (⌘Y)"), pane_switch("show-history", Pane::History, cx), cx))
+            .child(row(
+                "Default sizes",
+                Some("Drag a divider to resize a pane, double-click it to reset only that pane"),
+                Button::new("reset-layout").label("Reset sizes").outline().h(u(32.)).on_click(|_, window, cx| layout::reset(window, cx)),
                 cx,
             ))
             .child(hairline(cx).mt(u(10.)).mb(u(14.)))

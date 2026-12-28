@@ -7,7 +7,6 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, Escape, IndentInline, MoveDown, MoveUp};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::resizable::{resizable_panel, v_resizable};
 use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
 use gpui_component::tooltip::Tooltip;
@@ -16,9 +15,9 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, 
 use crate::console_model::*;
 use crate::console_view::*;
 use crate::data_ui::{self, DIcon};
+use crate::layout::{self, Pane};
 use crate::theme::u;
 
-const HISTORY_W: f32 = 300.;
 const PROMPT_W: Pixels = px(680.);
 /// Space between the prompt box and the text above and below it.
 const PROMPT_GAP: Pixels = px(5.);
@@ -28,11 +27,9 @@ impl ConsoleView {
         let bg = cx.theme().background;
         let toolbar = self.render_toolbar(cx);
         let editor = self.render_editor(window, cx);
-        let history = (!prefs(cx).history_hidden).then(|| self.render_history(cx));
+        let history = layout::visible(Pane::History, cx).then(|| self.render_history(window, cx));
         let results = self.render_results(cx);
-        let saved = prefs(cx).editor_height;
-        let view_h = window.viewport_size().height;
-        let editor_h = if saved > 0. { px(saved).min(view_h * 0.7) } else { view_h * 0.4 };
+        let editor_h = layout::size_of(Pane::Editor, window, cx);
         v_flex()
             .key_context(CONTEXT)
             .track_focus(&self.focus)
@@ -50,26 +47,27 @@ impl ConsoleView {
             .on_action(cx.listener(|this, _: &AskAi, window, cx| this.toggle_prompt(window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save_query(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_history(cx)))
+            .on_action(cx.listener(|_, _: &ToggleHistory, _, cx| layout::toggle(Pane::History, cx)))
             .on_action(cx.listener(|this, _: &FocusEditor, window, cx| this.focus_editor(window, cx)))
             .child(toolbar)
+            // both sides can shrink to their minimum: a size from a larger window still fits
             .child(
-                div().flex_1().min_h_0().w_full().child(
-                    v_resizable("console-split")
-                        .with_state(&self.split)
-                        .on_resize(|state, _, cx| {
-                            if let Some(h) = state.read(cx).sizes().first().map(|h| f32::from(*h).round()) {
-                                update_prefs(cx, |p| p.editor_height = h);
-                            }
-                        })
-                        .child(
-                            resizable_panel()
-                                .size(editor_h)
-                                .size_range(px(80.)..Pixels::MAX)
-                                .child(h_flex().size_full().items_start().child(div().flex_1().min_w_0().h_full().child(editor)).children(history)),
-                        )
-                        .child(resizable_panel().size_range(px(90.)..Pixels::MAX).child(div().size_full().child(results))),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .on_drag_move(layout::drag_listener(Pane::Editor))
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .h(editor_h)
+                            .min_h(Pane::Editor.min())
+                            .items_start()
+                            .on_drag_move(layout::drag_listener(Pane::History))
+                            .child(div().flex_1().min_w(Pane::History.rest()).h_full().child(editor))
+                            .children(history),
+                    )
+                    .child(div().relative().flex_1().min_h(Pane::Editor.rest()).w_full().child(results).child(layout::divider(Pane::Editor))),
             )
             .into_any_element()
     }
@@ -130,8 +128,8 @@ impl ConsoleView {
             )
             .child(
                 action("history", DIcon::Clock, "History", "Executed queries (⌘Y)")
-                    .selected(!prefs(cx).history_hidden)
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_history(cx))),
+                    .selected(layout::visible(Pane::History, cx))
+                    .on_click(cx.listener(|_, _, _, cx| layout::toggle(Pane::History, cx))),
             )
             .into_any_element()
     }
@@ -227,7 +225,7 @@ impl ConsoleView {
         let mode = |id: &'static str, label: &'static str, on: bool, edit: bool| {
             Button::new(id).xsmall().ghost().label(label).selected(on).disabled(running).on_click(cx.listener(move |this, _, window, cx| this.set_prompt_edit(edit, window, cx)))
         };
-        let modes = p.target.is_some().then(|| h_flex().flex_none().gap_0p5().child(mode("prompt-edit", "Change query", p.edit, true)).child(mode("prompt-new", "New query", !p.edit, false)));
+        let modes = p.target.is_some().then(|| h_flex().flex_none().ml(u(-4.)).gap_0p5().child(mode("prompt-edit", "Change query", p.edit, true)).child(mode("prompt-new", "New query", !p.edit, false)));
         let input = h_flex()
             .h(u(34.))
             .pl(u(10.))
@@ -248,11 +246,10 @@ impl ConsoleView {
                     })
                     .child(Editor::new(&p.input).xsmall().appearance(false).bordered(false).p_0().w_full().h(u(22.)).font_family(theme.font_family.clone()).text_size(u(13.5))),
             )
-            .children(modes)
             .child(data_ui::icon_button("prompt-close", DIcon::X, "Close (Esc)").xsmall().on_click(cx.listener(|this, _, window, cx| this.close_prompt(window, cx))));
         let footer = h_flex().min_h(u(28.)).pl(u(10.)).pr(u(6.)).py(u(3.)).gap_2().items_center().border_t_1().border_color(theme.border).text_size(u(12.)).text_color(theme.muted_foreground);
         let footer = match &p.state {
-            PromptState::Idle => footer.child(if p.edit { "↵ change the query" } else { "↵ write the query" }).child("@ table").child("esc close"),
+            PromptState::Idle => footer.children(modes).child(div().flex_1().min_w_0().truncate().child("↵ send · @ table · esc close")),
             PromptState::Running { status, .. } => footer
                 .child(Spinner::new().xsmall().color(theme.muted_foreground))
                 .child(div().flex_1().min_w_0().truncate().child(format!("{}…", status.trim_end_matches(['…', '.']))))
@@ -299,7 +296,7 @@ impl ConsoleView {
 
     // ---- history ---------------------------------------------------------------------------
 
-    fn render_history(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_history(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         let scope = |id: &'static str, label: &'static str, tip: &'static str, s: HistoryScope| {
             Button::new(id).xsmall().ghost().label(label).tooltip(tip).selected(self.scope == s).on_click(cx.listener(move |this, _, _, cx| this.set_scope(s, cx)))
@@ -353,11 +350,10 @@ impl ConsoleView {
             })
             .collect();
         v_flex()
-            .flex_none()
-            .w(u(HISTORY_W))
+            .relative()
+            .w(layout::size_of(Pane::History, window, cx))
+            .min_w(Pane::History.min())
             .h_full()
-            .border_l_1()
-            .border_color(theme.border)
             .child(
                 h_flex()
                     .h(u(34.))
@@ -381,6 +377,7 @@ impl ConsoleView {
                     .when(empty, |el| el.child(div().p(u(12.)).text_size(u(12.5)).child(data_ui::muted("Queries you run are kept here. Click one to put it back.", cx))))
                     .children(rows),
             )
+            .child(layout::divider(Pane::History))
             .into_any_element()
     }
 

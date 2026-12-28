@@ -20,6 +20,7 @@ use crate::data_dialogs;
 use crate::data_sql::{self, SharedSqlContext};
 use crate::data_ui::{self, DIcon};
 use crate::grid::{DataGrid, GridEvent};
+use crate::layout::{self, Pane};
 use crate::state;
 use crate::views::ViewEvent;
 
@@ -1524,13 +1525,13 @@ impl TableView {
         };
         Some(
             v_flex()
-                .w(u(360.))
-                .flex_none()
+                .relative()
+                .w(layout::size_of(Pane::Record, window, cx))
+                .min_w(Pane::Record.min())
                 .h_full()
-                .border_l_1()
-                .border_color(theme.border)
                 .child(header)
                 .child(body)
+                .child(layout::divider(Pane::Record))
                 .into_any_element(),
         )
     }
@@ -1748,8 +1749,9 @@ impl Render for TableView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
+                    .on_drag_move(layout::drag_listener(Pane::Record))
                     .child(
-                        div().flex_1().min_w_0().h_full().relative().child(self.grid.clone()),
+                        div().flex_1().min_w(Pane::Record.rest()).h_full().relative().child(self.grid.clone()),
                     )
                     .children(record),
             )

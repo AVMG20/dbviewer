@@ -13,8 +13,6 @@ use dbviewer_core::{AiAnswer, AiEvent, AiProvider, AiRequest, AiTask, AiTurn, Co
 use gpui::*;
 use gpui_component::WindowExt as _;
 use gpui_component::input::{EditorState, Escape, InputEvent, RopeExt as _, Spacer, SpacerProvider};
-use gpui_component::resizable::ResizableState;
-use serde::{Deserialize, Serialize};
 
 use crate::console_model::*;
 use crate::data_ai;
@@ -30,7 +28,6 @@ actions!(console_view, [RunStatement, RunAll, StopRunning, AskAi, FormatSql, Sav
 pub(crate) const CONTEXT: &str = "ConsoleView";
 /// Rows fetched per result.
 const MAX_ROWS: u32 = 1000;
-const KEY_PREFS: &str = "rs:console";
 
 struct KeysBound;
 impl Global for KeysBound {}
@@ -55,27 +52,6 @@ fn ensure_keys(cx: &mut App) {
         KeyBinding::new("cmd-y", ToggleHistory, Some(CONTEXT)),
         KeyBinding::new("cmd-l", FocusEditor, Some(CONTEXT)),
     ]);
-}
-
-/// Layout shared by all consoles (persisted).
-#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
-pub(crate) struct ConsolePrefs {
-    /// Height of the editor pane (0 = not dragged yet).
-    pub editor_height: f32,
-    pub history_hidden: bool,
-}
-impl Global for ConsolePrefs {}
-
-pub(crate) fn prefs(cx: &App) -> ConsolePrefs {
-    cx.try_global::<ConsolePrefs>().copied().unwrap_or_default()
-}
-
-pub(crate) fn update_prefs(cx: &mut App, f: impl FnOnce(&mut ConsolePrefs)) {
-    let mut p = prefs(cx);
-    f(&mut p);
-    cx.set_global(p);
-    data_ui::save_ui_json(cx, KEY_PREFS.into(), &p);
 }
 
 /// What the last run produced.
@@ -178,7 +154,6 @@ pub struct ConsoleView {
     pub(crate) editor: Entity<EditorState>,
     pub(crate) sql_ctx: SharedSqlContext,
     pub(crate) schemas: Vec<String>,
-    pub(crate) split: Entity<ResizableState>,
     /// Executed queries of this console, oldest first.
     pub(crate) history: Vec<HistoryItem>,
     /// Executed queries of the whole connection, newest first (loaded when shown).
@@ -214,10 +189,6 @@ impl ConsoleView {
     /// text and history when saved, else starts with `sql`.
     pub fn with_id(tab_id: String, conn_id: String, schema: String, sql: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         ensure_keys(cx);
-        if !cx.has_global::<ConsolePrefs>() {
-            let p = state::ui_get(cx, KEY_PREFS).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
-            cx.set_global::<ConsolePrefs>(p);
-        }
         let sql_ctx = data_sql::new_context(Driver::Postgres, true, false);
         let editor = cx.new(|cx| {
             let mut st = EditorState::new(window, cx)
@@ -261,7 +232,6 @@ impl ConsoleView {
             editor,
             sql_ctx,
             schemas: Vec::new(),
-            split: cx.new(|_| ResizableState::default()),
             history: Vec::new(),
             conn_history: Vec::new(),
             scope: HistoryScope::Console,
@@ -331,7 +301,7 @@ impl ConsoleView {
     }
 
     /// Dev-only, for screenshots: `DBVIEWER_DEBUG_CONSOLE_SQL` fills the editor,
-    /// `DBVIEWER_DEBUG_KEYS` sends keystrokes ("cmd-enter wait cmd-\\ text:hello"); `drag:x,y1,y2` drags with the mouse.
+    /// `DBVIEWER_DEBUG_KEYS` sends keystrokes ("cmd-enter wait cmd-\\ text:hello"); `drag:x1,y1,x2,y2` drags with the mouse.
     #[cfg(debug_assertions)]
     async fn debug_script(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) {
         if let Ok(sql) = std::env::var("DBVIEWER_DEBUG_CONSOLE_SQL") {
@@ -354,14 +324,14 @@ impl ConsoleView {
             }
             if let Some(d) = step.strip_prefix("drag:") {
                 let n: Vec<f32> = d.split(',').filter_map(|v| v.parse().ok()).collect();
-                let [x, from, to] = n[..] else { continue };
-                let (at, button) = (|y: f32| point(px(x), px(y)), MouseButton::Left);
+                let [x1, y1, x2, y2] = n[..] else { continue };
+                let (at, button) = (|t: f32| point(px(x1 + (x2 - x1) * t), px(y1 + (y2 - y1) * t)), MouseButton::Left);
                 let events = [
-                    PlatformInput::MouseMove(MouseMoveEvent { position: at(from), ..Default::default() }),
-                    PlatformInput::MouseDown(MouseDownEvent { button, position: at(from), click_count: 1, ..Default::default() }),
-                    PlatformInput::MouseMove(MouseMoveEvent { position: at((from + to) / 2.), pressed_button: Some(button), ..Default::default() }),
-                    PlatformInput::MouseMove(MouseMoveEvent { position: at(to), pressed_button: Some(button), ..Default::default() }),
-                    PlatformInput::MouseUp(MouseUpEvent { button, position: at(to), click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: at(0.), ..Default::default() }),
+                    PlatformInput::MouseDown(MouseDownEvent { button, position: at(0.), click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: at(0.5), pressed_button: Some(button), ..Default::default() }),
+                    PlatformInput::MouseMove(MouseMoveEvent { position: at(1.), pressed_button: Some(button), ..Default::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button, position: at(1.), click_count: 1, ..Default::default() }),
                 ];
                 for ev in events {
                     pause(150).await;
@@ -598,11 +568,6 @@ impl ConsoleView {
     }
 
     // ---- history ---------------------------------------------------------------------------
-
-    pub(crate) fn toggle_history(&mut self, cx: &mut Context<Self>) {
-        update_prefs(cx, |p| p.history_hidden = !p.history_hidden);
-        cx.refresh_windows();
-    }
 
     pub(crate) fn set_scope(&mut self, scope: HistoryScope, cx: &mut Context<Self>) {
         self.scope = scope;

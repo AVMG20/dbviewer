@@ -10,6 +10,7 @@ mod data_dialogs;
 mod data_sql;
 mod data_ui;
 mod grid;
+mod layout;
 mod palette;
 mod project_switcher;
 mod result_view;
@@ -34,6 +35,7 @@ fn main() {
     gpui_platform::application().with_assets(assets::Assets).run(|cx: &mut App| {
         gpui_component::init(cx);
         state::init(cx);
+        layout::init(cx);
         theme::init(cx);
         actions::init(cx);
         shell_workspace::init(cx);
@@ -47,11 +49,11 @@ fn main() {
         })
         .detach();
 
-        let window_bounds = app::restore_window_bounds(cx)
-            .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1360.), px(860.)), cx)));
+        let (window_bounds, display_id) = layout::restore_window(cx);
         let options = WindowOptions {
             window_bounds: Some(window_bounds),
-            window_min_size: Some(size(px(860.), px(520.))),
+            display_id,
+            window_min_size: Some(layout::MIN_WINDOW),
             titlebar: Some(TitlebarOptions {
                 title: Some("DB Viewer".into()),
                 appears_transparent: true,
