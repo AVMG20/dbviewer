@@ -6,18 +6,11 @@ use gpui_component::{ActiveTheme as _, IconNamed};
 
 /// Recessed background for headers and inputs (Delta).
 pub const RECESSED: u32 = 0x111216;
-/// Slightly raised surface (cards, bubbles).
-pub const RAISED: u32 = 0x1a1d21;
 
-/// Recessed surface of the active theme (headers, inputs, code cards, composer).
+/// Recessed surface of the active theme (headers, inputs, code cards).
 pub fn recessed(cx: &App) -> Hsla {
     if cx.theme().is_dark() { rgb(RECESSED).into() } else { rgb(0xf5f6f8).into() }
 }
-/// Slightly raised surface (prompt bubbles).
-pub fn raised(cx: &App) -> Hsla {
-    if cx.theme().is_dark() { rgb(RAISED).into() } else { rgb(0xf2f3f5).into() }
-}
-
 /// Icons from the app's embedded set used by the data views (the full set is kept).
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -229,4 +222,25 @@ pub fn section(label: impl Into<SharedString>, cx: &App) -> Div {
         .font_weight(FontWeight::MEDIUM)
         .text_color(cx.theme().muted_foreground)
         .child(label.into())
+}
+
+/// Markdown style: theme highlighting, recessed code cards.
+pub fn md_style(cx: &App) -> gpui_component::text::TextViewStyle {
+    let theme = cx.theme();
+    gpui_component::text::TextViewStyle {
+        highlight_theme: theme.highlight_theme.clone(),
+        is_dark: true,
+        paragraph_gap: rems(0.6),
+        code_block: StyleRefinement::default()
+            .bg(recessed(cx))
+            .border_1()
+            .border_color(theme.border)
+            .rounded(u(6.))
+            .px(u(12.))
+            .py(u(10.))
+            .font_family(theme.mono_font_family.clone())
+            .text_size(u(13.)),
+        table_head: StyleRefinement::default().bg(recessed(cx)).text_color(theme.muted_foreground),
+        ..Default::default()
+    }
 }

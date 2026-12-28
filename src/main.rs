@@ -3,7 +3,7 @@ mod app;
 mod assets;
 mod connection_dialog;
 mod console_model;
-mod console_blocks;
+mod console_ui;
 mod console_view;
 mod data_ai;
 mod data_dialogs;

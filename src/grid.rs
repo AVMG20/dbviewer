@@ -279,8 +279,6 @@ pub struct DataGrid {
     min_digits: usize,
     /// More rows exist than are loaded (offers "Search whole table").
     more_rows: bool,
-    /// Inline console grids: a tiny find box over the header instead of the full find bar.
-    compact_find: bool,
     width_key: Option<String>,
     saved_widths: BTreeMap<String, f32>,
     row_h: Pixels,
@@ -335,7 +333,6 @@ impl DataGrid {
             unsorted: None,
             min_digits: 3,
             more_rows: false,
-            compact_find: false,
             width_key: None,
             saved_widths: BTreeMap::new(),
             row_h: row_height(cx),
@@ -447,10 +444,6 @@ impl DataGrid {
         self.links = (out, inn);
     }
     /// Header clicks sort the loaded rows locally (asc → desc → off) instead of emitting Sort.
-    pub fn set_compact_find(&mut self, on: bool) {
-        self.compact_find = on;
-    }
-
     pub fn set_client_sort(&mut self, on: bool) {
         self.client_sort = on;
     }
@@ -1052,14 +1045,6 @@ impl DataGrid {
     }
     fn content_h(&self) -> Pixels {
         self.row_h * self.row_count() as f32
-    }
-
-    /// Height that shows all rows (header + rows + horizontal bar room) — for compact blocks.
-    pub fn natural_height(&self) -> Pixels {
-        self.header_h() + self.content_h() + self.bar() + px(2.)
-    }
-    pub fn row_h(&self) -> Pixels {
-        self.row_h
     }
 
     fn gutter_w(&self) -> Pixels {
@@ -1717,8 +1702,7 @@ impl DataGrid {
             });
             return;
         }
-        let placeholder = if self.compact_find { "Find" } else { "Find in rows" };
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in rows"));
         let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _window, cx| match ev {
             InputEvent::Change => this.run_find(true, cx),
             InputEvent::PressEnter { shift, .. } => this.find_step(!*shift, cx),
@@ -1855,74 +1839,6 @@ impl DataGrid {
             format!("{} of {}{}", f.current.map(|i| i + 1).unwrap_or(0), data_ui::fmt_count(f.matches.len() as i64), if f.capped { "+" } else { "" })
         };
         let can_table = self.more_rows && self.source.is_some() && !term_empty;
-        if self.compact_find {
-            // Tiny box over the right end of the header row: input, "3 of 41", close.
-            let h = (self.header_h() - px(6. * self.scale)).max(px(22.));
-            return Some(
-                div()
-                    .absolute()
-                    .top(px(3. * self.scale))
-                    .right(px(8. * self.scale))
-                    .occlude()
-                    .child(
-                        h_flex()
-                            .h(h)
-                            .pl(crate::theme::u(8.))
-                            .pr(crate::theme::u(2.))
-                            .gap(crate::theme::u(4.))
-                            .items_center()
-                            .rounded(crate::theme::u(5.))
-                            .border_1()
-                            .border_color(theme.primary.opacity(0.6))
-                            .bg(theme.popover)
-                            .shadow_md()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .on_scroll(|_, _, cx| cx.stop_propagation())
-                            .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                                let k = &ev.keystroke;
-                                match (k.key.as_str(), k.modifiers.platform || k.modifiers.control) {
-                                    ("escape", _) => {
-                                        this.close_find(window, cx);
-                                        cx.stop_propagation();
-                                    }
-                                    ("g", true) => {
-                                        this.find_step(!k.modifiers.shift, cx);
-                                        cx.stop_propagation();
-                                    }
-                                    ("f", true) => cx.stop_propagation(),
-                                    _ => {}
-                                }
-                            }))
-                            .child(gpui_component::Icon::new(DIcon::Search).xsmall().text_color(theme.muted_foreground))
-                            .child(
-                                div()
-                                    .w(crate::theme::u(130.))
-                                    .flex()
-                                    .items_center()
-                                    .text_size(crate::theme::u(13.))
-                                    .child(Input::new(&f.input).appearance(false).bordered(false).xsmall()),
-                            )
-                            .when(!counter.is_empty(), |el| {
-                                el.child(
-                                    div()
-                                        .text_size(crate::theme::u(12.))
-                                        .whitespace_nowrap()
-                                        .text_color(if f.matches.is_empty() { theme.red_light } else { theme.muted_foreground })
-                                        .child(counter.clone()),
-                                )
-                            })
-                            .child(
-                                Button::new("find-close")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(gpui_component::Icon::new(DIcon::X))
-                                    .tooltip("Close (Esc)")
-                                    .on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))),
-                            ),
-                    )
-                    .into_any_element(),
-            );
-        }
         // Zed-style buffer search bar: a row above the grid.
         let toggle = |id: &'static str, icon: DIcon, on: bool, tip: &'static str| {
             let b = Button::new(id).xsmall().icon(gpui_component::Icon::new(icon)).tooltip(tip).toggled(on);
@@ -2935,8 +2851,7 @@ impl Render for DataGrid {
                 )
         });
 
-        let find_el = self.render_find(cx);
-        let (find_box, find_bar) = if self.compact_find { (find_el, None) } else { (None, find_el) };
+        let find_bar = self.render_find(cx);
         let weak = cx.entity().downgrade();
         div()
             .id("data-grid")
@@ -2997,7 +2912,7 @@ impl Render for DataGrid {
                 }
             }))
             .when_some(find_bar, |el, bar| el.child(bar))
-            .child(div().relative().flex_1().min_h_0().w_full().child(canvas_el).children(editor_el).children(find_box))
+            .child(div().relative().flex_1().min_h_0().w_full().child(canvas_el).children(editor_el))
             .context_menu(move |menu, window, cx| {
                 let pos = window.mouse_position();
                 let Some(grid) = weak.upgrade() else { return menu };

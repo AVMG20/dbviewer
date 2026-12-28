@@ -587,7 +587,7 @@ impl StructureView {
                     )
                     .child(
                         gpui_component::text::TextView::markdown(("trg", i), format!("```sql\n{}\n```", t.definition.trim()))
-                            .style(crate::console_blocks::md_style(cx))
+                            .style(crate::data_ui::md_style(cx))
                             .selectable(true),
                     ),
             );

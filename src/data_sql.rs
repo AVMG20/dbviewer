@@ -1,4 +1,4 @@
-//! SQL editing helpers shared by the table filter bar and the console composer: schema-aware
+//! SQL editing helpers shared by the table filter bar and the console: schema-aware
 //! completion (columns, tables, keywords, `@table` mentions) and editor constructors.
 //! OWNER: data agent.
 use std::cell::RefCell;
@@ -19,7 +19,7 @@ pub struct SqlContext {
     pub index: Option<SchemaIndex>,
     /// Columns of the table being filtered (offered first, without a table prefix).
     pub focus_table: Option<String>,
-    /// Offer SQL completions (false = only `@table` mentions, e.g. the composer in Ask mode).
+    /// Offer SQL completions (false = only `@table` mentions, e.g. the console's AI prompt).
     pub sql: bool,
     /// Offer `@table` mentions.
     pub mentions: bool,

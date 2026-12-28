@@ -14,7 +14,13 @@ pub struct AppSettings(pub Settings);
 impl Global for AppSettings {}
 
 pub fn init(cx: &mut App) {
-    let core = Core::open().unwrap_or_else(|e| panic!("dbviewer: cannot open app data: {e}"));
+    // dev builds can run on a copy of the app data; a release build ignores the variable
+    let dir = std::env::var_os("DBVIEWER_DATA_DIR").filter(|d| cfg!(debug_assertions) && !d.is_empty());
+    let core = match dir {
+        Some(dir) => Core::open_in(std::path::PathBuf::from(dir)),
+        None => Core::open(),
+    };
+    let core = core.unwrap_or_else(|e| panic!("dbviewer: cannot open app data: {e}"));
     let settings = guard(|| core.settings()).unwrap_or_default();
     cx.set_global(AppCore(core));
     cx.set_global(AppSettings(settings));

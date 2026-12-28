@@ -77,11 +77,15 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Table data", "⌘Z / ⇧⌘Z", "Undo / redo a staged change"),
     ("Table data", "⌘R / F5", "Refresh"),
     ("Table data", "⌘C / ⇧⌘C", "Copy / copy with headers"),
-    ("Console", "↵", "Send (single-line prompt or SQL)"),
-    ("Console", "⌘↵", "Always send"),
-    ("Console", "⇧↵", "New line"),
-    ("Console", "↑ (empty composer)", "Recall the previous entry"),
+    ("Console", "⌘↵", "Run the statement at the cursor, or the selection"),
+    ("Console", "⇧⌘↵", "Run every statement"),
+    ("Console", "⌘\\", "Write or change SQL with AI, at the cursor"),
     ("Console", "⌘.", "Cancel the running query"),
+    ("Console", "↑ (empty editor)", "Previous executed query"),
+    ("Console", "⌘Y", "Show or hide the executed queries"),
+    ("Console", "⌥⇧F", "Format the selection, or everything"),
+    ("Console", "⌘S", "Save the statement as a saved query"),
+    ("Console", "⌘L", "Go to the editor"),
 ];
 
 pub fn init(cx: &mut App) {

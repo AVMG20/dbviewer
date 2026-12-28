@@ -1,269 +1,212 @@
-//! Console thread model: blocks, persistence (ui_state `rs:thread:<conn>:<id>`), AI context.
-//! OWNER: data agent.
-use std::time::Instant;
+//! Console model: the saved document (editor text + executed queries), where statements go in
+//! the editor, and small SQL text helpers. OWNER: data agent.
+use std::ops::Range;
 
-use dbviewer_core::{AiEvent, AiProvider, AiTask, AiTurn, QueryResult, Value, copy};
-use gpui::{Entity, SharedString, Task};
+use dbviewer_core::{Driver, QueryResult, StatementRange, sqltext};
+use gpui::{Entity, SharedString};
 use serde::{Deserialize, Serialize};
 
 use crate::grid::DataGrid;
 
-pub type BlockId = u64;
+/// Executed queries kept per console.
+const MAX_HISTORY: usize = 200;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RunState {
-    Running,
-    Done,
-    Error,
-    Canceled,
-}
-
-/// Where a SQL block came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum Origin {
-    #[default]
-    User,
-    Ai,
-    History,
-}
-
+/// One result of a run (a statement can return rows, a row count or an error).
 pub struct ResultEntry {
+    /// "SELECT users", for the result tabs.
+    pub label: SharedString,
     pub result: QueryResult,
     pub grid: Option<Entity<DataGrid>>,
     /// The grid's event subscription: dropped together with the result.
     pub _sub: Option<gpui::Subscription>,
 }
 
-pub struct SqlBlock {
+/// An executed query of a console.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct HistoryItem {
     pub sql: String,
-    pub origin: Origin,
-    pub explain: bool,
-    pub state: RunState,
-    #[allow(dead_code)]
-    pub query_id: String,
-    #[allow(dead_code)]
-    pub started: Option<Instant>,
-    pub results: Vec<ResultEntry>,
+    /// Unix seconds of the last run (0 = unknown).
+    pub at: i64,
+    /// "124 rows · 38 ms"
+    pub summary: String,
     pub error: String,
-    /// Summary restored from a saved thread (results are not persisted).
-    pub saved_summary: String,
-    pub collapsed: bool,
-}
-
-/// One step of the AI's activity (shown in the collapsible activity line).
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub enum Activity {
-    Status(String),
-    ReadTables(Vec<String>),
-    Explored { sql: String, rows: i64, error: String },
-}
-
-pub struct AiBlock {
-    pub task: AiTask,
-    pub prompt: String,
-    pub state: RunState,
-    pub request_id: String,
-    pub model: String,
-    pub started: Option<Instant>,
-    pub duration_ms: i64,
-    pub status: String,
-    pub activity: Vec<Activity>,
-    pub thinking: String,
-    pub text: String,
-    pub sql: String,
-    pub writes: bool,
-    pub error: String,
-    pub expanded: bool,
-    /// Result of running `sql` inside this card (None = not run yet).
-    pub run: Option<SqlRun>,
-    /// Show the full SQL (long SQL is collapsed to a few lines).
-    pub sql_expanded: bool,
-    /// One-line answer from the rows of the run ("Summarize").
-    pub summary: Option<CardSummary>,
-    /// Restored from a saved thread (not persisted): never a target of ⌘↵ "run the latest AI
-    /// query", whatever its saved run state says; its Run button still works.
-    pub restored: bool,
-    pub _task: Option<Task<()>>,
-}
-
-/// The one-line answer of an AI card (AiTask::Summarize over the card's result).
-pub struct CardSummary {
-    pub state: RunState,
-    pub text: String,
-    pub error: String,
-    pub _task: Option<Task<()>>,
-}
-
-/// One run of an AI card's SQL (shown inside the card).
-pub struct SqlRun {
-    pub state: RunState,
-    pub results: Vec<ResultEntry>,
-    pub error: String,
-    /// Restored threads: the summary of the run (results are not persisted).
-    pub saved_summary: String,
-}
-
-impl AiBlock {
-    pub fn new(task: AiTask, prompt: String, model: String) -> AiBlock {
-        AiBlock {
-            task,
-            prompt,
-            state: RunState::Running,
-            request_id: uuid::Uuid::new_v4().to_string(),
-            model,
-            started: Some(Instant::now()),
-            duration_ms: 0,
-            status: String::new(),
-            activity: Vec::new(),
-            thinking: String::new(),
-            text: String::new(),
-            sql: String::new(),
-            writes: false,
-            error: String::new(),
-            expanded: false,
-            run: None,
-            sql_expanded: false,
-            summary: None,
-            restored: false,
-            _task: None,
-        }
-    }
-
-    pub fn apply_event(&mut self, ev: AiEvent) {
-        match ev {
-            AiEvent::Status { text } => {
-                self.status = text.clone();
-                if self.activity.last() != Some(&Activity::Status(text.clone())) {
-                    self.activity.push(Activity::Status(text));
-                }
-            }
-            AiEvent::Thinking { delta } => self.thinking.push_str(&delta),
-            AiEvent::Text { delta } => self.text.push_str(&delta),
-            AiEvent::ReadTables { tables } => self.activity.push(Activity::ReadTables(tables)),
-            AiEvent::Explored { sql, rows, error } => self.activity.push(Activity::Explored { sql, rows, error }),
-        }
-    }
-
-    /// "Thought for 3s · read 3 tables · ran 2 queries · 4.1s"
-    pub fn activity_summary(&self) -> String {
-        let mut parts = Vec::new();
-        if !self.thinking.trim().is_empty() {
-            parts.push("Thought it through".to_string());
-        }
-        let mut tables: Vec<&String> = Vec::new();
-        let mut queries = 0;
-        for a in &self.activity {
-            match a {
-                Activity::ReadTables(t) => {
-                    for x in t {
-                        if !tables.contains(&x) {
-                            tables.push(x);
-                        }
-                    }
-                }
-                Activity::Explored { .. } => queries += 1,
-                Activity::Status(_) => {}
-            }
-        }
-        if !tables.is_empty() {
-            parts.push(format!("Read {} {}", tables.len(), if tables.len() == 1 { "table" } else { "tables" }));
-        }
-        if queries > 0 {
-            parts.push(format!("ran {} {}", queries, if queries == 1 { "query" } else { "queries" }));
-        }
-        let ms = match self.started {
-            Some(t) if self.state == RunState::Running => t.elapsed().as_millis() as i64,
-            _ => self.duration_ms,
-        };
-        if ms > 0 {
-            parts.push(crate::data_ui::fmt_ms(ms));
-        }
-        if parts.is_empty() {
-            return String::new();
-        }
-        let mut s = parts.join(" · ");
-        if let Some(first) = s.get(0..1) {
-            s = first.to_uppercase() + &s[1..];
-        }
-        s
-    }
-}
-
-pub enum BlockKind {
-    Prompt(String),
-    Sql(SqlBlock),
-    Ai(AiBlock),
-    Note { text: String, error: bool },
-}
-
-pub struct Block {
-    pub id: BlockId,
-    pub kind: BlockKind,
 }
 
 // ---- persistence ---------------------------------------------------------------------------
 
+/// A console tab as saved in ui_state (`rs:console:<conn>:<tab id>`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
-pub struct ThreadDoc {
-    pub id: String,
+pub struct ConsoleDoc {
     pub title: String,
-    pub conn_id: String,
     pub schema: String,
-    pub provider: Option<AiProvider>,
-    pub model: String,
-    /// Thinking effort ("" = default).
-    pub effort: String,
-    /// Read block by block: one block this build can't parse (a newer build's block type) is
-    /// skipped instead of failing the whole thread, which the next save would then overwrite.
-    #[serde(deserialize_with = "lenient_blocks")]
-    pub blocks: Vec<SavedBlock>,
-    pub updated_at: String,
+    /// The editor's text.
+    pub sql: String,
+    /// Executed queries, oldest first.
+    pub history: Vec<HistoryItem>,
 }
 
-fn lenient_blocks<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<SavedBlock>, D::Error> {
-    let raw: Vec<serde_json::Value> = Deserialize::deserialize(d)?;
-    Ok(raw.into_iter().filter_map(|v| serde_json::from_value(v).ok()).collect())
+pub fn console_key(conn_id: &str, id: &str) -> String {
+    format!("rs:console:{conn_id}:{id}")
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "camelCase")]
-pub enum SavedBlock {
-    Prompt { text: String },
-    Sql { sql: String, #[serde(default)] origin: Origin, #[serde(default)] summary: String, #[serde(default)] error: String },
-    Ai {
-        #[serde(default)]
-        task: AiTask,
-        #[serde(default)]
-        prompt: String,
-        #[serde(default)]
-        text: String,
-        #[serde(default)]
-        sql: String,
-        #[serde(default)]
-        writes: bool,
-        #[serde(default)]
-        activity: Vec<Activity>,
-        #[serde(default)]
-        duration_ms: i64,
-        #[serde(default)]
-        error: String,
-        /// The card's SQL was run: its summary ("10 rows · 26 ms") or error.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        run_summary: Option<String>,
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        run_error: String,
-        /// The card's one-line answer (Summarize).
-        #[serde(default, skip_serializing_if = "String::is_empty")]
-        summary: String,
-    },
-    Note { text: String, #[serde(default)] error: bool },
-}
-
+/// Key of the chat-style thread older versions saved for a console tab.
 pub fn thread_key(conn_id: &str, id: &str) -> String {
     format!("rs:thread:{conn_id}:{id}")
 }
+
+/// Opens a chat-style thread as a console: the SQL that ran becomes its history, the last SQL
+/// goes into the editor.
+pub fn doc_from_thread(thread: &serde_json::Value) -> ConsoleDoc {
+    let text = |v: &serde_json::Value, key: &str| v.get(key).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let mut doc = ConsoleDoc { title: text(thread, "title"), schema: text(thread, "schema"), ..Default::default() };
+    let at = text(thread, "updatedAt").parse().unwrap_or(0);
+    for b in thread.get("blocks").and_then(|b| b.as_array()).into_iter().flatten() {
+        let sql = text(b, "sql");
+        if sql.is_empty() {
+            continue;
+        }
+        let (ran, summary, error) = match b.get("type").and_then(|t| t.as_str()) {
+            Some("sql") => (true, text(b, "summary"), text(b, "error")),
+            Some("ai") => (b.get("run_summary").is_some_and(|v| v.is_string()) || b.get("run_error").is_some(), text(b, "run_summary"), text(b, "run_error")),
+            _ => continue,
+        };
+        doc.sql = sql.clone();
+        if ran {
+            push_history(&mut doc.history, HistoryItem { sql, at, summary, error });
+        }
+    }
+    doc
+}
+
+/// Adds an executed query as the newest one; running the same SQL again moves it up.
+pub fn push_history(history: &mut Vec<HistoryItem>, mut item: HistoryItem) {
+    item.sql = item.sql.trim().trim_end_matches(';').trim_end().to_string();
+    history.retain(|h| h.sql != item.sql);
+    history.push(item);
+    if history.len() > MAX_HISTORY {
+        history.drain(..history.len() - MAX_HISTORY);
+    }
+}
+
+pub fn now_secs() -> i64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// Unix seconds of a "2026-11-17T10:02:49Z" timestamp (0 = not one).
+pub fn parse_utc(s: &str) -> i64 {
+    let n: Vec<i64> = s.trim_end_matches('Z').split(['-', 'T', ':']).filter_map(|p| p.parse().ok()).collect();
+    let [y, m, d, h, min, sec] = n[..] else { return 0 };
+    // days since the epoch (proleptic Gregorian, years starting in March)
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    days * 86_400 + h * 3600 + min * 60 + sec
+}
+
+/// "just now", "5m ago", "3h ago", "2d ago" ("" = unknown time).
+pub fn ago(at: i64, now: i64) -> String {
+    if at <= 0 {
+        return String::new();
+    }
+    match (now - at).max(0) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{}m ago", s / 60),
+        s if s < 86_400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86_400),
+    }
+}
+
+// ---- statements in the editor --------------------------------------------------------------
+
+/// `sql` closed with a `;` (on its own line after a trailing line comment, which would hide it).
+pub fn with_semicolon(driver: Driver, sql: &str) -> String {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let n = sqltext::split_statements(driver, sql).len();
+    let closed = format!("{sql};");
+    if sqltext::split_statements(driver, &format!("{closed} select 1")).len() > n { closed } else { format!("{sql}\n;") }
+}
+
+/// The statement ⌘\ changes: the one the cursor is in or directly behind, on the same line.
+/// `None` on a blank line outside a statement.
+pub fn statement_near(driver: Driver, doc: &str, cursor: usize) -> Option<StatementRange> {
+    let stmts = sqltext::split_statements(driver, doc);
+    if let Some(s) = stmts.iter().find(|s| s.start <= cursor && cursor <= s.end) {
+        return Some(s.clone());
+    }
+    let same_line = |a: usize, b: usize| !doc[a.min(b)..a.max(b)].contains('\n');
+    let before = stmts.iter().rev().find(|s| s.end <= cursor).filter(|s| same_line(s.end, cursor));
+    before.or_else(|| stmts.iter().find(|s| s.start >= cursor).filter(|s| same_line(cursor, s.start))).cloned()
+}
+
+/// Range of `sql` (a whole statement or a script) in `doc`; the last one when it is there more
+/// than once.
+pub fn find_statement(driver: Driver, doc: &str, sql: &str) -> Option<Range<usize>> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    if sqltext::split_statements(driver, sql).len() > 1 {
+        return doc.rfind(sql).map(|i| i..i + sql.len());
+    }
+    sqltext::split_statements(driver, doc).iter().rev().find(|s| s.sql == sql).map(|s| s.start..s.end)
+}
+
+/// An edit that puts `sql` into `doc` as a statement of its own.
+#[derive(Debug, PartialEq)]
+pub struct Insertion {
+    pub range: Range<usize>,
+    pub text: String,
+    /// Caret after the edit: the end of the new statement.
+    pub caret: usize,
+}
+
+/// Puts `sql` on the blank line `at` is on, else after the statement `at` is in, with a blank
+/// line around it and the statement before it closed.
+pub fn insert_statement(driver: Driver, doc: &str, at: usize, sql: &str) -> Insertion {
+    let mut at = at.min(doc.len());
+    while !doc.is_char_boundary(at) {
+        at -= 1;
+    }
+    let line_start = |p: usize| doc[..p].rfind('\n').map(|i| i + 1).unwrap_or(0);
+    let line_end = |p: usize| doc[p..].find('\n').map(|i| p + i).unwrap_or(doc.len());
+    let stmts = sqltext::split_statements(driver, doc);
+    let prev = stmts.iter().rev().find(|s| s.start <= at);
+    let blank = doc[line_start(at)..line_end(at)].trim().is_empty() && !prev.is_some_and(|s| at < s.end);
+    // the text from `from` to `to` is replaced
+    let (from, to) = if blank {
+        (line_start(at), line_end(at))
+    } else {
+        // behind the statement, its `;` and what else is on that line, but before a next statement
+        let end = prev.map(|s| s.end).unwrap_or(at);
+        let next = stmts.iter().find(|s| s.start >= end).map(|s| s.start).unwrap_or(doc.len());
+        let semi = doc[end..next].find(';').map(|i| end + i + 1);
+        let p = if next < line_end(end) { semi.unwrap_or(end) } else { line_end(semi.unwrap_or(end)) };
+        (p, p)
+    };
+    let mut range = from..to;
+    let mut text = String::new();
+    if let Some(s) = prev.filter(|s| !doc[s.end..from].contains(';')) {
+        range.start = s.end;
+        text = format!(";{}", &doc[s.end..from]);
+    }
+    let before = format!("{}{text}", &doc[..range.start]);
+    if !before.trim().is_empty() {
+        let newlines = before.len() - before.trim_end_matches('\n').len();
+        text.push_str(&"\n".repeat(2usize.saturating_sub(newlines)));
+    }
+    let body = with_semicolon(driver, sql);
+    let caret = range.start + text.len() + body.trim_end_matches(';').trim_end().len();
+    text.push_str(&body);
+    let rest = &doc[to..];
+    if !rest.trim().is_empty() {
+        let newlines = rest.len() - rest.trim_start_matches('\n').len();
+        text.push_str(&"\n".repeat(2usize.saturating_sub(newlines)));
+    }
+    Insertion { range, text, caret }
+}
+
+// ---- results -------------------------------------------------------------------------------
 
 /// "124 rows · 38 ms" / "3 rows affected" / error.
 pub fn result_summary(r: &QueryResult) -> String {
@@ -281,174 +224,7 @@ pub fn result_summary(r: &QueryResult) -> String {
     }
 }
 
-pub fn save_block(b: &Block) -> Option<SavedBlock> {
-    Some(match &b.kind {
-        BlockKind::Prompt(t) => SavedBlock::Prompt { text: t.clone() },
-        BlockKind::Sql(s) => {
-            if s.state == RunState::Running {
-                return Some(SavedBlock::Sql { sql: s.sql.clone(), origin: s.origin, summary: "Interrupted".into(), error: String::new() });
-            }
-            let summary = if s.results.is_empty() {
-                s.saved_summary.clone()
-            } else {
-                s.results.iter().map(|r| result_summary(&r.result)).collect::<Vec<_>>().join("; ")
-            };
-            SavedBlock::Sql { sql: s.sql.clone(), origin: s.origin, summary, error: s.error.clone() }
-        }
-        BlockKind::Ai(a) => SavedBlock::Ai {
-            task: a.task,
-            prompt: a.prompt.clone(),
-            text: a.text.clone(),
-            sql: a.sql.clone(),
-            writes: a.writes,
-            activity: a.activity.clone(),
-            duration_ms: a.duration_ms,
-            error: if a.state == RunState::Running { "Interrupted".into() } else { a.error.clone() },
-            run_summary: a.run.as_ref().map(|r| {
-                if r.state == RunState::Running {
-                    "Interrupted".to_string()
-                } else if r.results.is_empty() {
-                    r.saved_summary.clone()
-                } else {
-                    r.results.iter().filter(|x| x.result.error.is_empty()).map(|x| result_summary(&x.result)).collect::<Vec<_>>().join("; ")
-                }
-            }),
-            run_error: a.run.as_ref().map(|r| r.error.clone()).unwrap_or_default(),
-            summary: a.summary.as_ref().filter(|s| s.state == RunState::Done).map(|s| s.text.clone()).unwrap_or_default(),
-        },
-        BlockKind::Note { text, error } => SavedBlock::Note { text: text.clone(), error: *error },
-    })
-}
-
-pub fn restore_block(id: BlockId, b: SavedBlock) -> Block {
-    let kind = match b {
-        SavedBlock::Prompt { text } => BlockKind::Prompt(text),
-        SavedBlock::Sql { sql, origin, summary, error } => BlockKind::Sql(SqlBlock {
-            sql,
-            origin,
-            explain: false,
-            state: if error.is_empty() { RunState::Done } else { RunState::Error },
-            query_id: String::new(),
-            started: None,
-            results: Vec::new(),
-            error,
-            saved_summary: summary,
-            collapsed: false,
-        }),
-        SavedBlock::Ai { task, prompt, text, sql, writes, activity, duration_ms, error, run_summary, run_error, summary } => {
-            let mut a = AiBlock::new(task, prompt, String::new());
-            a.restored = true;
-            a.state = if error.is_empty() { RunState::Done } else { RunState::Error };
-            a.started = None;
-            a.text = text;
-            a.sql = sql;
-            a.writes = writes;
-            a.activity = activity;
-            a.duration_ms = duration_ms;
-            a.error = error;
-            if run_summary.is_some() || !run_error.is_empty() {
-                a.run = Some(SqlRun {
-                    state: if run_error.is_empty() { RunState::Done } else { RunState::Error },
-                    results: Vec::new(),
-                    error: run_error,
-                    saved_summary: run_summary.unwrap_or_default(),
-                });
-            }
-            if !summary.is_empty() {
-                a.summary = Some(CardSummary { state: RunState::Done, text: summary, error: String::new(), _task: None });
-            }
-            BlockKind::Ai(a)
-        }
-        SavedBlock::Note { text, error } => BlockKind::Note { text, error },
-    };
-    Block { id, kind }
-}
-
-/// Columns + first rows as TSV, capped at `max_bytes` (AI context / summaries).
-pub fn compact_result(r: &QueryResult, max_rows: usize, max_bytes: usize) -> String {
-    if !r.error.is_empty() {
-        return format!("ERROR: {}", r.error);
-    }
-    if !r.has_result_set {
-        return format!("{} rows affected", r.rows_affected.max(0));
-    }
-    let cols: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
-    let rows: Vec<Vec<Value>> = r.rows.iter().take(max_rows).cloned().collect();
-    let mut s = copy::render(copy::CopyFormat::Tsv, &cols, &rows, true, "NULL");
-    if s.len() > max_bytes {
-        let mut cut = max_bytes;
-        while !s.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        s.truncate(cut);
-        s.push_str("\n…");
-    }
-    if r.rows.len() > max_rows || r.has_more {
-        s.push_str(&format!("\n({} rows total{})", r.rows.len(), if r.has_more { "+" } else { "" }));
-    }
-    s
-}
-
-/// Earlier turns of the thread as AI context (most recent last, capped).
-pub fn history(blocks: &[Block], upto: usize) -> Vec<AiTurn> {
-    let mut turns = Vec::new();
-    for b in blocks.iter().take(upto) {
-        match &b.kind {
-            BlockKind::Prompt(t) => turns.push(AiTurn { role: "user".into(), text: t.clone(), ..Default::default() }),
-            BlockKind::Ai(a) if a.task != AiTask::Name => {
-                if a.text.is_empty() && a.sql.is_empty() {
-                    continue;
-                }
-                let result = match &a.run {
-                    Some(r) => match r.results.last() {
-                        Some(x) => compact_result(&x.result, 20, 3000),
-                        None if !r.error.is_empty() => format!("ERROR: {}", r.error),
-                        None => r.saved_summary.clone(),
-                    },
-                    None => String::new(),
-                };
-                turns.push(AiTurn { role: "assistant".into(), text: a.text.clone(), sql: a.sql.clone(), result })
-            }
-            BlockKind::Sql(s) => {
-                let result = if let Some(r) = s.results.last() {
-                    compact_result(&r.result, 20, 3000)
-                } else if !s.error.is_empty() {
-                    format!("ERROR: {}", s.error)
-                } else {
-                    s.saved_summary.clone()
-                };
-                turns.push(AiTurn { role: "user".into(), text: "Ran this SQL".into(), sql: s.sql.clone(), result });
-            }
-            _ => {}
-        }
-    }
-    let n = turns.len();
-    if n > 14 {
-        turns.drain(..n - 14);
-    }
-    turns
-}
-
-/// Safety badge of a SQL text: (writes, label, tooltip). "Read-only" or "Writes · UPDATE t".
-pub fn sql_badge(driver: dbviewer_core::Driver, sql: &str) -> (bool, String, String) {
-    let stmts = dbviewer_core::sqltext::split_statements(driver, sql);
-    let writes: Vec<String> = stmts
-        .iter()
-        .filter(|s| s.writes)
-        .map(|s| if s.table.is_empty() { s.kind.to_uppercase() } else { format!("{} {}", s.kind.to_uppercase(), s.table) })
-        .collect();
-    if writes.is_empty() {
-        return (false, "Read-only".into(), "Only reads data: nothing in the database changes.".into());
-    }
-    let mut label = format!("Writes · {}", writes[0]);
-    if writes.len() > 1 {
-        label.push_str(&format!(" +{}", writes.len() - 1));
-    }
-    let tip = format!("Changes data: {}. Review it before running.", writes.join(", "));
-    (true, label, tip)
-}
-
-/// Thread title from the first prompt: the first few words.
+/// Console title from an AI prompt: the first few words.
 pub fn title_from(prompt: &str) -> SharedString {
     let words: Vec<&str> = prompt.split_whitespace().filter(|w| !w.starts_with('/')).take(6).collect();
     let mut t = words.join(" ").trim_end_matches(['?', '.', '!', ',']).to_string();
@@ -586,6 +362,83 @@ mod tests {
     use super::*;
     use core::prelude::v1::test;
 
+    const PG: Driver = Driver::Postgres;
+
+    /// The document after inserting, with `|` at the caret.
+    fn inserted(doc: &str, sql: &str) -> String {
+        let at = doc.find('|').unwrap();
+        let doc = doc.replace('|', "");
+        let ins = insert_statement(PG, &doc, at, sql);
+        let mut out = doc.clone();
+        out.replace_range(ins.range, &ins.text);
+        // it must be a statement of its own
+        assert!(find_statement(PG, &out, sql).is_some(), "{out}");
+        assert_eq!(sqltext::split_statements(PG, &out).len(), sqltext::split_statements(PG, &doc).len() + 1, "{out}");
+        out.insert(ins.caret, '|');
+        out
+    }
+
+    #[test]
+    fn inserting_statements() {
+        assert_eq!(inserted("|", "select 1"), "select 1|;");
+        assert_eq!(inserted("select 1|", "select 2;"), "select 1;\n\nselect 2|;");
+        assert_eq!(inserted("select 1;|", "select 2"), "select 1;\n\nselect 2|;");
+        assert_eq!(inserted("sel|ect 1;\nselect 3;", "select 2"), "select 1;\n\nselect 2|;\n\nselect 3;");
+        assert_eq!(inserted("select 1\n\n|\n\nselect", "select 2"), "select 1\n\n|\n\nselect".replace('|', "") + ";\n\nselect 2|;");
+        assert_eq!(inserted("select 1;\n\n|\n\nselect 3", "select 2"), "select 1;\n\nselect 2|;\n\nselect 3");
+        assert_eq!(inserted("select 1;\n|", "select 2"), "select 1;\n\nselect 2|;");
+        assert_eq!(inserted("select 1; -- one|", "select 2"), "select 1; -- one\n\nselect 2|;");
+        assert_eq!(inserted("select 1| -- one", "select 2"), "select 1; -- one\n\nselect 2|;");
+        assert_eq!(inserted("selec|t 1; select 3", "select 2"), "select 1;\n\nselect 2|;\n\n select 3");
+        assert_eq!(inserted("-- notes|", "select 2"), "-- notes\n\nselect 2|;");
+        assert_eq!(inserted("select 'é'|", "select 2"), "select 'é';\n\nselect 2|;");
+    }
+
+    #[test]
+    fn semicolons() {
+        assert_eq!(with_semicolon(PG, " select 1 ; "), "select 1;");
+        assert_eq!(with_semicolon(PG, "select 1 -- all"), "select 1 -- all\n;");
+    }
+
+    #[test]
+    fn statement_at_the_cursor() {
+        let doc = "select 1;\n\nselect 2\nfrom t; -- c\n";
+        let near = |c: usize| statement_near(PG, doc, c).map(|s| s.sql);
+        assert_eq!(near(0).unwrap(), "select 1");
+        assert_eq!(near(9).unwrap(), "select 1");
+        assert_eq!(near(10), None);
+        assert_eq!(near(13).unwrap(), "select 2\nfrom t");
+        assert_eq!(near(doc.len() - 1).unwrap(), "select 2\nfrom t");
+        assert_eq!(near(doc.len()), None);
+        assert_eq!(statement_near(PG, "", 0).map(|s| s.sql), None);
+    }
+
+    #[test]
+    fn old_threads_open_as_consoles() {
+        let thread = serde_json::json!({"title": "t", "schema": "s", "updatedAt": "100", "blocks": [
+            {"type": "prompt", "text": "hi"},
+            {"type": "sql", "sql": "select 1", "summary": "1 row"},
+            {"type": "ai", "sql": "select 2", "run_summary": "2 rows"},
+            {"type": "sql", "sql": "select 1", "error": "boom"},
+            {"type": "ai", "sql": "select 3"},
+            {"type": "fromTheFuture", "x": 1},
+        ]});
+        let doc = doc_from_thread(&thread);
+        assert_eq!((doc.title.as_str(), doc.schema.as_str(), doc.sql.as_str()), ("t", "s", "select 3"));
+        let ran: Vec<_> = doc.history.iter().map(|h| (h.sql.as_str(), h.summary.as_str(), h.error.as_str(), h.at)).collect();
+        assert_eq!(ran, vec![("select 2", "2 rows", "", 100), ("select 1", "", "boom", 100)]);
+    }
+
+    #[test]
+    fn times() {
+        assert_eq!(parse_utc("1970-01-01T00:00:00Z"), 0);
+        assert_eq!(parse_utc("2024-02-29T12:30:05Z"), 1_709_209_805);
+        assert_eq!(parse_utc("nope"), 0);
+        assert_eq!(ago(100, 130), "just now");
+        assert_eq!(ago(100, 100 + 7200), "2h ago");
+        assert_eq!(ago(0, 100), "");
+    }
+
     #[test]
     fn simple_selects() {
         let s = |q: &str| simple_select(q);
@@ -606,13 +459,6 @@ mod tests {
         assert_eq!(s("--ab中\nSELECT * FROM t").unwrap().0, "t");
         // keywords inside block comments are not clauses
         assert_eq!(s("SELECT * FROM users WHERE active = 1 /* order by created_at */").unwrap().3, "");
-    }
-
-    #[test]
-    fn thread_doc_skips_unknown_blocks() {
-        let doc: ThreadDoc = serde_json::from_str(r#"{"title":"t","blocks":[{"type":"fromTheFuture","x":1},{"type":"prompt","text":"hi"}]}"#).unwrap();
-        assert_eq!(doc.title, "t");
-        assert_eq!(doc.blocks.len(), 1);
     }
 
     #[test]

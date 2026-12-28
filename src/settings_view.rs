@@ -139,6 +139,10 @@ impl Render for SettingsView {
         let default_model = select("ai-model", &s.ai_model, model_options(("Default", "")), 160., |v, _, cx| {
             state::update_settings(cx, |s| s.ai_model = v);
         });
+        let efforts = dbviewer_core::Settings::EFFORTS.iter().map(|e| (if e.is_empty() { "Default".to_string() } else { capitalize(e) }, e.to_string())).collect();
+        let thinking = select("ai-effort", &s.ai_effort, efforts, 160., |v, _, cx| {
+            state::update_settings(cx, |s| s.ai_effort = v);
+        });
         let tab_names = select("name-model", &name_value, model_options(("Off", NAME_OFF)), 160., |v, _, cx| {
             state::update_settings(cx, |s| s.ai_name_model = v);
         });
@@ -247,7 +251,7 @@ impl Render for SettingsView {
             .child(section_label("AI", cx))
             .child(row(
                 "AI features",
-                Some("Ask questions in consoles, AI filters, fix and explain"),
+                Some("Write and fix SQL in consoles (⌘\\), plain-language filters"),
                 Switch::new("ai-enabled").checked(s.ai_enabled).small().on_click(|v: &bool, _, cx| {
                     let v = *v;
                     state::update_settings(cx, |s| s.ai_enabled = v);
@@ -255,8 +259,9 @@ impl Render for SettingsView {
                 cx,
             ))
             .child(cli_row)
-            .child(row("Default model", Some("Model for questions, filters, fix and explain"), default_model, cx))
-            .child(row("Tab names", Some("Names new console tabs from your first question (Off uses its first words)"), tab_names, cx))
+            .child(row("Default model", Some("Model for writing and fixing SQL, and filters"), default_model, cx))
+            .child(row("Thinking", Some("How long the model thinks before it answers"), thinking, cx))
+            .child(row("Tab names", Some("Names a console from your first AI prompt (Off uses its first words)"), tab_names, cx))
             .child(div().pt(u(8.)).text_size(u(11.5)).text_color(c.placeholder).child(format!("Data: {}", crate::app::data_dir_label(cx))))
     }
 }
