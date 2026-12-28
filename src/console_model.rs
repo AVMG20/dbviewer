@@ -17,6 +17,8 @@ pub struct ResultEntry {
     pub label: SharedString,
     pub result: QueryResult,
     pub grid: Option<Entity<DataGrid>>,
+    /// The other rows can be fetched by running the statement again (see `can_page`).
+    pub pageable: bool,
     /// The grid's event subscription: dropped together with the result.
     pub _sub: Option<gpui::Subscription>,
 }
@@ -208,6 +210,36 @@ pub fn insert_statement(driver: Driver, doc: &str, at: usize, sql: &str) -> Inse
 
 // ---- results -------------------------------------------------------------------------------
 
+/// Rows per result page: the default and what the page size menu offers.
+pub const RESULT_PAGE: u32 = 1000;
+pub const RESULT_PAGES: [u32; 6] = [100, 250, 500, 1000, 5000, 10_000];
+
+/// Which results of a run can be paged. Paging runs the statement again, so it must only read,
+/// and nothing after it in the same run may have changed what it reads (a write, USE, SET).
+pub fn can_page(driver: Driver, statements: &[&str]) -> Vec<bool> {
+    let mut reads = true;
+    let mut out: Vec<bool> = statements
+        .iter()
+        .rev()
+        .map(|s| {
+            reads = reads && sqltext::reads_only(driver, s);
+            reads
+        })
+        .collect();
+    out.reverse();
+    out
+}
+
+/// "1,001–2,000", on the last page "2,001–2,345 of 2,345".
+pub fn page_range(r: &QueryResult) -> String {
+    use crate::data_ui::fmt_count;
+    if r.rows.is_empty() {
+        return "no more rows".into();
+    }
+    let range = format!("{}–{}", fmt_count(r.offset + 1), fmt_count(r.offset + r.rows.len() as i64));
+    if r.total >= 0 { format!("{range} of {}", fmt_count(r.total)) } else { range }
+}
+
 /// "124 rows · 38 ms" / "3 rows affected" / error.
 pub fn result_summary(r: &QueryResult) -> String {
     if !r.error.is_empty() {
@@ -215,7 +247,7 @@ pub fn result_summary(r: &QueryResult) -> String {
     }
     let ms = crate::data_ui::fmt_ms(r.duration_ms);
     if r.has_result_set {
-        let more = if r.has_more || r.truncated { "+" } else { "" };
+        let more = if r.has_more { "+" } else { "" };
         format!("{}{} · {}", crate::data_ui::plural(r.rows.len() as i64, "row", "rows"), more, ms)
     } else if r.rows_affected >= 0 {
         format!("{} affected · {}", crate::data_ui::plural(r.rows_affected, "row", "rows"), ms)
@@ -376,6 +408,19 @@ mod tests {
         assert_eq!(sqltext::split_statements(PG, &out).len(), sqltext::split_statements(PG, &doc).len() + 1, "{out}");
         out.insert(ins.caret, '|');
         out
+    }
+
+    #[test]
+    fn paging_results() {
+        let my = |s: &[&str]| can_page(Driver::Mysql, s);
+        assert_eq!(my(&[r"select * from t where sku like 'a\_b%'"]), [true]);
+        assert_eq!(my(&["select * from t for update"]), [false]);
+        assert_eq!(my(&["set @x = 1", "select @x"]), [false, true]);
+        assert_eq!(my(&["select * from t", "use other", "select * from t"]), [false, false, true]);
+        let page = |offset, n, total| page_range(&QueryResult { offset, total, rows: vec![vec![]; n], ..Default::default() });
+        assert_eq!(page(1000, 1000, -1), "1,001–2,000");
+        assert_eq!(page(2000, 345, 2345), "2,001–2,345 of 2,345");
+        assert_eq!(page(2000, 0, -1), "no more rows");
     }
 
     #[test]

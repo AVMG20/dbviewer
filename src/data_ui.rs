@@ -208,6 +208,38 @@ pub fn save_ui_json<T: serde::Serialize>(cx: &App, key: String, value: &T) {
     crate::state::ui_set(cx, key, json);
 }
 
+/// Previous / next and the page size for a query result. `go` gets the offset and the page size.
+/// `None` when everything fits on the smallest page.
+pub fn result_pager(r: &dbviewer_core::QueryResult, size: u32, busy: bool, cx: &App, go: impl Fn(i64, u32, &mut Window, &mut App) + Clone + 'static) -> Option<Div> {
+    use crate::console_model::{RESULT_PAGES, page_range};
+    use gpui_component::button::{Button, ButtonVariants as _};
+    use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+    use gpui_component::{Disableable as _, Sizable as _};
+    let n = r.rows.len() as i64;
+    if !r.has_more && r.offset == 0 && n <= RESULT_PAGES[0] as i64 {
+        return None;
+    }
+    // from what is shown, not from the page size: it can have changed since
+    let (prev, next) = ((r.offset - size as i64).max(0), r.offset + n);
+    let (go_prev, go_next) = (go.clone(), go.clone());
+    Some(
+        gpui_component::h_flex()
+            .flex_none()
+            .gap_1()
+            .items_center()
+            .child(icon_button("prev-page", DIcon::ArrowLeft, "Previous page").disabled(busy || r.offset == 0).on_click(move |_, window, cx| go_prev(prev, size, window, cx)))
+            .child(muted(page_range(r), cx))
+            .child(icon_button("next-page", DIcon::ArrowRight, "Next page").disabled(busy || !r.has_more).on_click(move |_, window, cx| go_next(next, size, window, cx)))
+            .child(Button::new("page-size").small().ghost().disabled(busy).label(format!("{} / page", fmt_count(size as i64))).dropdown_menu(move |mut menu, _, _| {
+                for s in RESULT_PAGES {
+                    let go = go.clone();
+                    menu = menu.item(PopupMenuItem::new(format!("{} rows", fmt_count(s as i64))).checked(s == size).on_click(move |_, window, cx| go(0, s, window, cx)));
+                }
+                menu
+            })),
+    )
+}
+
 /// A flat toolbar icon button with tooltip.
 pub fn icon_button(id: impl Into<ElementId>, icon: DIcon, tooltip: &'static str) -> gpui_component::button::Button {
     use gpui_component::Sizable as _;

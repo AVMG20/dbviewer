@@ -437,8 +437,16 @@ impl ConsoleView {
             }))
         });
         let summary = if entry.result.error.is_empty() { result_summary(&entry.result) } else { String::new() };
-        let cut = rows && (entry.result.has_more || entry.result.truncated);
         let weak = cx.entity().downgrade();
+        let pager = (rows && entry.pageable)
+            .then(|| {
+                let weak = weak.clone();
+                data_ui::result_pager(&entry.result, self.page_size, self.running.is_some(), cx, move |offset, size, window, cx| {
+                    weak.update(cx, |this, cx| this.show_page(offset, size, window, cx)).ok();
+                })
+            })
+            .flatten();
+        let cut = rows && entry.result.has_more && pager.is_none();
         let header = h_flex()
             .h(u(38.))
             .flex_none()
@@ -450,6 +458,7 @@ impl ConsoleView {
             .children(tabs)
             .child(div().flex_none().px_1().text_size(u(13.)).text_color(theme.muted_foreground).child(summary))
             .when(cut, |el| el.child(div().flex_none().text_size(u(13.)).text_color(theme.yellow).child(format!("first {} rows", data_ui::fmt_count(entry.result.rows.len() as i64)))))
+            .children(pager)
             .when(self.running.is_some(), |el| el.child(Spinner::new().small().color(theme.muted_foreground)))
             .child(div().flex_1());
         let header = if rows {

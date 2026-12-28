@@ -703,11 +703,12 @@ pub(crate) fn cell_value(pool: &Arc<Pool>, req: &CellRequest, cols: &[Column]) -
 // ---------------------------------------------------------------------------
 // Console
 
-/// Runs one statement on `c`, collecting at most `max_rows` rows.
-fn run_one(c: &mut Conn, sql: &str, max_rows: usize) -> QueryResult {
+/// Runs one statement on `c`, collecting at most `max_rows` rows after the first `offset`.
+fn run_one(c: &mut Conn, sql: &str, offset: usize, max_rows: usize) -> QueryResult {
     let start = Instant::now();
     let mut res = empty_result(sql);
     let mut sink = Collect::new(max_rows);
+    sink.skip = offset;
     match c.query(sql, &[], &mut sink) {
         Ok(out) => {
             if out.has_result_set {
@@ -728,8 +729,10 @@ fn run_one(c: &mut Conn, sql: &str, max_rows: usize) -> QueryResult {
                 res.has_more = sink.has_more;
                 res.truncated = sink.has_more
                     || res.rows.iter().flatten().any(|v| matches!(v, Value::LongText { .. } | Value::Binary { truncated: true, .. }));
-                if !sink.has_more {
-                    res.total = res.rows.len() as i64;
+                res.offset = offset as i64;
+                // past the end the total stays unknown
+                if !sink.has_more && (offset == 0 || !res.rows.is_empty()) {
+                    res.total = res.offset + res.rows.len() as i64;
                 }
             } else {
                 res.rows_affected = out.affected.map(|n| n as i64).unwrap_or(-1);
@@ -772,6 +775,10 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
             return Err(err(ErrorCode::ReadOnly, "connection is read-only: the statement may hide another statement in a quoted string"));
         }
     }
+    if req.page.is_some() && (stmts.len() != 1 || !sqltok::script_reads_only(d, &req.sql)) {
+        return Err(invalid("only a single statement that just reads can be paged"));
+    }
+    let offset = req.page.unwrap_or(0).max(0) as usize;
     let max_rows = if req.max_rows == 0 { DEFAULT_MAX_ROWS } else { req.max_rows.min(MAX_CONSOLE_ROWS) } as usize;
     let track = ctx.runner.track(&req.query_id, &pool.cfg.id);
     let mut lease = ctx.runner.acquire(pool, &req.session_id, &req.schema)?;
@@ -790,7 +797,7 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
             let res = if pool.read_only {
                 match c.batch(crate::conn::begin_read_only(d)) {
                     Ok(()) => {
-                        let r = run_one(c, sql, max_rows);
+                        let r = run_one(c, sql, offset, max_rows);
                         if c.batch("ROLLBACK").is_err() {
                             *slot = None;
                         }
@@ -803,7 +810,7 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
                     }
                 }
             } else {
-                run_one(c, sql, max_rows)
+                run_one(c, sql, offset, max_rows)
             };
             track.run.clear_handle();
             if let Some(c) = slot.as_ref() {
@@ -823,14 +830,16 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
         res.query_id = req.query_id.clone();
         res.index = i;
         let n = if res.has_result_set { res.rows.len() as i64 } else { res.rows_affected };
-        (ctx.history)(QueryHistory {
-            conn_id: pool.cfg.id.clone(),
-            sql: sql.clone(),
-            duration_ms: res.duration_ms,
-            row_count: n,
-            error: res.error.clone(),
-            ..Default::default()
-        });
+        if req.page.is_none() {
+            (ctx.history)(QueryHistory {
+                conn_id: pool.cfg.id.clone(),
+                sql: sql.clone(),
+                duration_ms: res.duration_ms,
+                row_count: n,
+                error: res.error.clone(),
+                ..Default::default()
+            });
+        }
         let stop = !res.error.is_empty();
         out.push(res);
         if stop {
@@ -887,13 +896,13 @@ pub(crate) fn explain(runner: &Runner, pool: &Arc<Pool>, req: &QueryRequest) -> 
             let ro = d != Driver::Sqlite || pool.read_only;
             let res = if ro {
                 c.batch(crate::conn::begin_read_only(d))?;
-                let r = run_one(c, q, 10_000);
+                let r = run_one(c, q, 0, 10_000);
                 if c.batch("ROLLBACK").is_err() {
                     c.discard(); // never back to the pool inside a transaction
                 }
                 r
             } else {
-                run_one(c, q, 10_000)
+                run_one(c, q, 0, 10_000)
             };
             if res.error.is_empty() {
                 let mut res = res;

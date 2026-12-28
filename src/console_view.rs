@@ -26,8 +26,6 @@ use crate::views::ViewEvent;
 actions!(console_view, [RunStatement, RunAll, StopRunning, AskAi, FormatSql, SaveQuery, ToggleHistory, FocusEditor]);
 
 pub(crate) const CONTEXT: &str = "ConsoleView";
-/// Rows fetched per result.
-const MAX_ROWS: u32 = 1000;
 
 struct KeysBound;
 impl Global for KeysBound {}
@@ -63,6 +61,8 @@ pub(crate) struct Output {
     pub error: String,
     pub canceled: bool,
     pub sql: String,
+    /// The schema it ran in (the picker can have changed since).
+    pub schema: String,
 }
 
 impl Output {
@@ -80,6 +80,8 @@ pub(crate) struct RunningQuery {
     query_id: String,
     /// Stop was pressed; the server has not answered yet.
     pub stopping: bool,
+    /// Fetches another page: the results stay when it fails or is stopped.
+    paging: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,6 +166,8 @@ pub struct ConsoleView {
     recall: Option<usize>,
     pub(crate) running: Option<RunningQuery>,
     pub(crate) output: Option<Output>,
+    /// Rows per result page.
+    pub(crate) page_size: u32,
     pub(crate) prompt: Option<AiPrompt>,
     selection: Option<SharedString>,
     /// Pending write of the document (typing is saved with a short delay).
@@ -239,6 +243,7 @@ impl ConsoleView {
             recall: None,
             running: None,
             output: None,
+            page_size: RESULT_PAGE,
             prompt: None,
             selection: None,
             save_task: None,
@@ -700,7 +705,7 @@ impl ConsoleView {
         }
         let ddl = stmts.iter().any(|s| matches!(s.kind.as_str(), "create" | "alter" | "drop" | "rename" | "truncate" | "comment"));
         let query_id = uuid::Uuid::new_v4().to_string();
-        self.running = Some(RunningQuery { query_id: query_id.clone(), stopping: false });
+        self.running = Some(RunningQuery { query_id: query_id.clone(), stopping: false, paging: false });
         // the text that runs is on disk before it runs
         self.save(cx);
         let req = QueryRequest {
@@ -708,16 +713,18 @@ impl ConsoleView {
             query_id: query_id.clone(),
             sql: sql.clone(),
             schema: self.schema.clone(),
-            max_rows: MAX_ROWS,
+            max_rows: self.page_size,
             session_id: self.tab_id.clone(),
+            page: None,
         };
+        let schema = self.schema.clone();
         let task = state::call(cx, move |core| if explain { core.explain(&req).map(|r| vec![r]) } else { core.run_query(&req) });
         cx.spawn_in(window, async move |this, cx| {
             let res = task.await;
             this.update_in(cx, |this, window, cx| {
                 // given up on (Stop pressed twice): a newer run may be showing
                 if this.running.as_ref().is_some_and(|r| r.query_id == query_id) {
-                    this.finished(sql, explain, ddl, res, window, cx);
+                    this.finished(sql, schema, explain, ddl, res, window, cx);
                 }
             })
             .ok();
@@ -727,10 +734,11 @@ impl ConsoleView {
         cx.notify();
     }
 
-    fn finished(&mut self, sql: String, explain: bool, ddl: bool, res: dbviewer_core::Result<Vec<QueryResult>>, window: &mut Window, cx: &mut Context<Self>) {
+    #[allow(clippy::too_many_arguments)]
+    fn finished(&mut self, sql: String, schema: String, explain: bool, ddl: bool, res: dbviewer_core::Result<Vec<QueryResult>>, window: &mut Window, cx: &mut Context<Self>) {
         self.running = None;
         self.selection = None;
-        let mut out = Output { sql, ..Default::default() };
+        let mut out = Output { sql, schema, ..Default::default() };
         match res {
             Ok(results) => {
                 if !explain {
@@ -763,14 +771,84 @@ impl ConsoleView {
         cx.notify();
     }
 
+    /// Shows the rows from `offset` on in the active result, `size` per page. Runs its statement
+    /// again; the rows on screen stay until the new ones are there.
+    pub(crate) fn show_page(&mut self, offset: i64, size: u32, window: &mut Window, cx: &mut Context<Self>) {
+        if self.running.is_some() {
+            return;
+        }
+        let Some(out) = &self.output else { return };
+        let ix = out.active;
+        let Some(entry) = out.entries.get(ix).filter(|e| e.pageable) else { return };
+        let query_id = uuid::Uuid::new_v4().to_string();
+        let req = QueryRequest {
+            conn_id: self.conn_id.clone(),
+            query_id: query_id.clone(),
+            sql: entry.result.statement.clone(),
+            schema: out.schema.clone(),
+            max_rows: size,
+            session_id: self.tab_id.clone(),
+            page: Some(offset),
+        };
+        self.running = Some(RunningQuery { query_id: query_id.clone(), stopping: false, paging: true });
+        let task = state::call(cx, move |core| core.run_query(&req));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            this.update_in(cx, |this, window, cx| {
+                // given up on (Stop pressed twice): a newer run may be showing
+                if this.running.as_ref().is_none_or(|r| r.query_id != query_id) {
+                    return;
+                }
+                let stopped = this.running.take().is_some_and(|r| r.stopping);
+                let res = res.map_err(|e| e.message).and_then(|r| match r.into_iter().next() {
+                    Some(r) if r.error.is_empty() => Ok(r),
+                    Some(r) => Err(r.error),
+                    None => Err("canceled".into()),
+                });
+                match res {
+                    Ok(r) => {
+                        this.page_size = size;
+                        this.set_page(ix, r, cx);
+                    }
+                    Err(_) if stopped => {}
+                    Err(e) => crate::shell_dialogs::notify_error(window, cx, format!("Could not load the page: {e}")),
+                }
+                cx.emit(ViewEvent::TitleChanged);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        cx.emit(ViewEvent::TitleChanged);
+        cx.notify();
+    }
+
+    /// Puts a fetched page in result `ix`.
+    fn set_page(&mut self, ix: usize, r: QueryResult, cx: &mut Context<Self>) {
+        let Some(out) = &mut self.output else { return };
+        let active = out.active == ix;
+        let Some(entry) = out.entries.get_mut(ix) else { return };
+        if let Some(grid) = &entry.grid {
+            grid.update(cx, |g, cx| {
+                g.set_row_offset(r.offset);
+                g.set_result(&r.columns, r.rows.clone(), false, cx);
+            });
+        }
+        entry.result = r;
+        if active {
+            self.selection = None;
+        }
+    }
+
     /// Wraps results in entries (grids for result sets) and subscribes to the grids.
     fn make_entries(&mut self, results: Vec<QueryResult>, window: &mut Window, cx: &mut Context<Self>) -> Vec<ResultEntry> {
         let (driver, conn) = (self.driver, self.conn_id.clone());
         let mut out = Vec::new();
-        for r in results {
+        let pageable = can_page(driver, &results.iter().map(|r| r.statement.as_str()).collect::<Vec<_>>());
+        for (r, pageable) in results.into_iter().zip(pageable) {
             let label = statement_label(driver, &r.statement);
             if !r.has_result_set || !r.error.is_empty() {
-                out.push(ResultEntry { label, result: r, grid: None, _sub: None });
+                out.push(ResultEntry { label, result: r, grid: None, pageable: false, _sub: None });
                 continue;
             }
             let grid = cx.new(DataGrid::new);
@@ -791,7 +869,7 @@ impl ConsoleView {
                 }
                 _ => {}
             });
-            out.push(ResultEntry { label, result: r, grid: Some(grid), _sub: Some(sub) });
+            out.push(ResultEntry { label, result: r, grid: Some(grid), pageable, _sub: Some(sub) });
         }
         out
     }
@@ -800,7 +878,13 @@ impl ConsoleView {
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let Some(r) = &mut self.running else { return };
         if r.stopping {
+            let paging = r.paging;
             self.running = None;
+            if paging {
+                cx.emit(ViewEvent::TitleChanged);
+                cx.notify();
+                return;
+            }
             self.output = Some(Output { canceled: true, error: "Stopped waiting for the server. The query may still finish there.".into(), ..Default::default() });
         } else {
             r.stopping = true;

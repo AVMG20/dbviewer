@@ -121,12 +121,14 @@ pub(crate) struct Collect {
     pub cols: Vec<RawCol>,
     pub rows: Vec<Vec<Cell>>,
     pub max: usize,
+    /// Rows still to drop before collecting starts.
+    pub skip: usize,
     pub has_more: bool,
 }
 
 impl Collect {
     pub fn new(max: usize) -> Self {
-        Collect { cols: vec![], rows: vec![], max, has_more: false }
+        Collect { cols: vec![], rows: vec![], max, skip: 0, has_more: false }
     }
 }
 
@@ -135,6 +137,10 @@ impl Sink for Collect {
         self.cols = cols.to_vec();
     }
     fn row(&mut self, cells: Vec<Cell>) -> Result<bool> {
+        if self.skip > 0 {
+            self.skip -= 1;
+            return Ok(true);
+        }
         if self.max > 0 && self.rows.len() >= self.max {
             self.has_more = true;
             return Ok(false);

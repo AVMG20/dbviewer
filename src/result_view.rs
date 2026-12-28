@@ -16,8 +16,8 @@ use crate::state;
 use crate::theme::u;
 use crate::views::ViewEvent;
 
-/// Rows fetched when re-running from a result tab.
-const RERUN_MAX_ROWS: u32 = 10_000;
+/// Rows per page when the tab runs the query itself.
+const DEFAULT_PAGE: u32 = 10_000;
 
 pub struct ResultView {
     conn_id: String,
@@ -27,6 +27,9 @@ pub struct ResultView {
     grid: Entity<DataGrid>,
     sql_view: Entity<EditorState>,
     driver: Driver,
+    page_size: u32,
+    /// Other pages can be fetched: the SQL only reads (false until the driver is known).
+    pageable: bool,
     running: bool,
     error: Option<String>,
     sel_text: Option<SharedString>,
@@ -84,6 +87,9 @@ impl ResultView {
             grid,
             sql_view,
             driver: Driver::Postgres,
+            // a cut result goes on with the console's page size
+            page_size: result.as_ref().filter(|r| r.has_more).map_or(DEFAULT_PAGE, |r| r.rows.len() as u32),
+            pageable: false,
             running: false,
             error: None,
             sel_text: None,
@@ -107,13 +113,15 @@ impl ResultView {
                     return;
                 };
                 this.driver = d;
+                this.pageable = dbviewer_core::sqltext::reads_only(d, &this.sql);
+                cx.notify();
                 let (src, conn) = (this.result.as_ref().and_then(|r| r.source.clone()), this.conn_id.clone());
                 this.grid.update(cx, |g, _| {
                     g.set_source(src, d);
                     g.set_console_conn(Some(conn), d);
                 });
                 if restore {
-                    if !dbviewer_core::sqltext::reads_only(d, &this.sql) {
+                    if !this.pageable {
                         this.running = false;
                         this.error = Some("Not re-run on restore because the statement is not a plain read. Use Re-run to run it again.".into());
                         cx.emit(ViewEvent::TitleChanged);
@@ -139,6 +147,7 @@ impl ResultView {
         self.grid.update(cx, |g, cx| {
             g.set_source(src, driver);
             g.set_console_conn(Some(conn), driver);
+            g.set_row_offset(r.offset);
             g.set_result(&cols, rows, false, cx);
             g.set_editable(false, cx);
         });
@@ -178,6 +187,11 @@ impl ResultView {
     }
 
     fn rerun(&mut self, cx: &mut Context<Self>) {
+        self.fetch(None, self.page_size, cx);
+    }
+
+    /// Runs the query: again from the start, or for the rows from offset `page` on.
+    fn fetch(&mut self, page: Option<i64>, size: u32, cx: &mut Context<Self>) {
         self.run_seq += 1;
         let seq = self.run_seq;
         self.running = true;
@@ -188,8 +202,9 @@ impl ResultView {
             query_id: uuid::Uuid::new_v4().to_string(),
             sql: self.sql.clone(),
             schema: self.schema.clone(),
-            max_rows: RERUN_MAX_ROWS,
+            max_rows: size,
             session_id: String::new(),
+            page,
         };
         let task = state::call(cx, move |core| core.run_query(&req));
         cx.spawn(async move |this, cx| {
@@ -201,7 +216,12 @@ impl ResultView {
                 this.running = false;
                 match res {
                     Ok(results) => match results.into_iter().rev().find(|r| r.has_result_set || !r.error.is_empty()) {
-                        Some(r) => this.show(r, cx),
+                        // the page on screen stays
+                        Some(r) if page.is_some() && !r.error.is_empty() => this.error = Some(r.error),
+                        Some(r) => {
+                            this.page_size = size;
+                            this.show(r, cx);
+                        }
                         None => {
                             // don't leave the previous run's rows and summary next to the error
                             this.result = None;
@@ -265,9 +285,20 @@ impl Render for ResultView {
         let theme = cx.theme();
         let source = self.result.as_ref().and_then(|r| r.source.clone());
         let summary = self.result.as_ref().map(crate::console_model::result_summary).unwrap_or_default();
-        let truncated = self.result.as_ref().is_some_and(|r| r.has_more || r.truncated);
         let n = self.result.as_ref().map(|r| r.rows.len()).unwrap_or(0);
         let weak = cx.entity().downgrade();
+        let pager = self.result.as_ref().filter(|_| self.pageable).and_then(|r| {
+            let weak = weak.clone();
+            data_ui::result_pager(r, self.page_size, self.running, cx, move |offset, size, _, cx| {
+                weak.update(cx, |this, cx| {
+                    if !this.running {
+                        this.fetch(Some(offset), size, cx);
+                    }
+                })
+                .ok();
+            })
+        });
+        let cut = pager.is_none() && self.result.as_ref().is_some_and(|r| r.has_more);
         let sql = self.sql.clone();
         let toolbar = h_flex()
             .h(u(44.))
@@ -307,7 +338,7 @@ impl Render for ResultView {
                     .icon(Icon::new(DIcon::Play))
                     .label("Re-run")
                     .loading(self.running)
-                    .tooltip("Run again (up to 10,000 rows)")
+                    .tooltip("Run again, from the first row")
                     .on_click(cx.listener(|this, _, window, cx| this.confirm_rerun(window, cx))),
             )
             .child(data_ui::icon_button("copy-sql", DIcon::Copy, "Copy SQL").on_click(move |_, window, cx| {
@@ -337,7 +368,8 @@ impl Render for ResultView {
             .text_size(u(13.))
             .text_color(theme.muted_foreground)
             .child(summary)
-            .when(truncated, |el| el.child(div().text_color(theme.yellow).child(format!("showing first {} rows", data_ui::fmt_count(n as i64)))))
+            .children(pager)
+            .when(cut, |el| el.child(div().text_color(theme.yellow).child(format!("showing first {} rows", data_ui::fmt_count(n as i64)))))
             .child(div().flex_1())
             .child(Button::new("copy-as").small().ghost().icon(Icon::new(DIcon::Copy)).label("Copy as").dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;

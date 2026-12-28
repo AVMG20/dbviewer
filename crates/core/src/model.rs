@@ -691,6 +691,9 @@ pub struct QueryRequest {
     /// Console tab id: runs with the same session id share one DB session (SET/USE/BEGIN carry
     /// over). Release with close_session.
     pub session_id: String,
+    /// Shows another part of a result that already ran: runs the statement again and returns the
+    /// rows from this offset on. One statement that only reads; not added to the history.
+    pub page: Option<i64>,
 }
 
 /// One statement of a SQL text (split_statements).

@@ -148,6 +148,24 @@ fn exercise(c: &Core, conn: &str) {
     let r = c.run_query(&QueryRequest { conn_id: conn.into(), sql: "select * from sales_order".into(), max_rows: 10, ..Default::default() }).unwrap();
     assert_eq!(r[0].rows.len(), 10);
     assert!(r[0].has_more);
+    // the rest of a console result, page by page
+    let all = q(c, conn, "select entity_id from sales_order order by entity_id desc").remove(0);
+    assert_eq!((all.rows.len(), all.has_more, all.total), (1000, true, -1));
+    let ran = c.history(conn, "", 100).unwrap().len();
+    let page = |sql: &str, offset| c.run_query(&QueryRequest { conn_id: conn.into(), sql: sql.into(), max_rows: 600, page: Some(offset), ..Default::default() });
+    let get = |offset| page("select entity_id from sales_order order by entity_id desc", offset).unwrap().remove(0);
+    let p = get(600);
+    assert_eq!((p.rows.len(), p.offset, p.has_more, p.total), (600, 600, true, -1));
+    assert_eq!(p.rows[..400], all.rows[600..]);
+    let p = get(1400);
+    assert_eq!((p.rows.len(), p.offset, p.has_more, p.total), (600, 1400, false, 2000));
+    let p = get(1800);
+    assert_eq!((p.rows.len(), p.has_more, p.total), (200, false, 2000));
+    let p = get(2000);
+    assert_eq!((p.rows.len(), p.columns.len(), p.has_more, p.total), (0, 1, false, -1));
+    assert!(page("delete from no_such_table", 0).is_err());
+    assert!(page("select 1; select 2", 0).is_err());
+    assert_eq!(c.history(conn, "", 100).unwrap().len(), ran);
     let ex = c.explain(&QueryRequest { conn_id: conn.into(), sql: "select * from sales_order where entity_id = 5".into(), ..Default::default() }).unwrap();
     assert!(!ex.rows.is_empty());
     assert!(!c.history(conn, "", 10).unwrap().is_empty());
