@@ -144,6 +144,84 @@ pub fn keywords(driver: Driver) -> &'static [&'static str] {
     }
 }
 
+/// What a piece of SQL is, for coloring it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqlPart {
+    Keyword,
+    /// ASC, DESC, NULLS FIRST, COLLATE.
+    Modifier,
+    Boolean,
+    /// NULL, `interval '1 day'`, the type after `::`.
+    Type,
+    Function,
+    Str,
+    Number,
+    Operator,
+    Bracket,
+    Delimiter,
+    Comment,
+}
+
+/// Words a condition, ORDER BY or subquery uses as syntax. Function names and words that are more
+/// often a column name (`date`, `name`, `type`) are left out.
+const FRAGMENT_KEYWORDS: &[&str] = &[
+    "and", "or", "not", "in", "is", "like", "ilike", "rlike", "regexp", "glob", "similar", "between", "exists", "escape",
+    "case", "when", "then", "else", "end", "any", "all", "some", "distinct", "as", "select", "from", "where", "join",
+    "inner", "outer", "cross", "on", "using", "group", "order", "by", "having", "limit", "offset", "union", "intersect",
+    "except", "over", "partition", "xor", "div",
+];
+
+/// The colored parts of a SQL fragment (a WHERE condition, an ORDER BY list) in text order, as
+/// byte ranges. Works on tokens, so it also holds for text that is no complete statement, which a
+/// SQL grammar only sees as an error. Names and parameters are not listed.
+pub fn fragment_parts(driver: Driver, sql: &str) -> Vec<(std::ops::Range<usize>, SqlPart)> {
+    use sqltok::Kind;
+    let toks = sqltok::tokenize(driver, sql).tokens;
+    let mut out = Vec::new();
+    // the tokenizer drops comments: they are what is left between two tokens
+    let gap = |out: &mut Vec<_>, from: usize, to: usize| {
+        let Some(text) = sql.get(from..to) else { return };
+        let t = text.trim();
+        if !t.is_empty() {
+            let start = from + (text.len() - text.trim_start().len());
+            out.push((start..start + t.len(), SqlPart::Comment));
+        }
+    };
+    let mut pos = 0;
+    for (i, t) in toks.iter().enumerate() {
+        gap(&mut out, pos, t.start);
+        pos = t.end;
+        let prev = i.checked_sub(1).map(|p| &toks[p]);
+        let next = toks.get(i + 1);
+        let part = match t.kind {
+            Kind::Str => Some(SqlPart::Str),
+            Kind::Number => Some(SqlPart::Number),
+            Kind::Ident | Kind::Param => None,
+            Kind::Punct => Some(match t.text.as_str() {
+                "(" | ")" | "[" | "]" => SqlPart::Bracket,
+                "," | "." | ";" => SqlPart::Delimiter,
+                _ => SqlPart::Operator,
+            }),
+            // `t.end`, `end.id`: a name, whatever the word
+            Kind::Word if prev.is_some_and(|p| p.text == ".") || next.is_some_and(|n| n.text == ".") => None,
+            Kind::Word => match t.lower.as_str() {
+                "true" | "false" => Some(SqlPart::Boolean),
+                "null" => Some(SqlPart::Type),
+                "asc" | "desc" | "nulls" | "collate" => Some(SqlPart::Modifier),
+                "first" | "last" if prev.is_some_and(|p| p.is("nulls")) => Some(SqlPart::Modifier),
+                "interval" if next.is_some_and(|n| matches!(n.kind, Kind::Str | Kind::Number)) => Some(SqlPart::Type),
+                w if FRAGMENT_KEYWORDS.contains(&w) => Some(SqlPart::Keyword),
+                _ if prev.is_some_and(|p| p.text == "::") => Some(SqlPart::Type),
+                _ if next.is_some_and(|n| n.text == "(") => Some(SqlPart::Function),
+                _ => None,
+            },
+        };
+        out.extend(part.map(|p| (t.start..t.end, p)));
+    }
+    gap(&mut out, pos, sql.len());
+    out
+}
+
 const SQL_START: &[&str] = &[
     "select", "with", "insert", "update", "delete", "show", "describe", "desc", "explain", "create", "alter", "drop",
     "set", "use", "begin", "commit", "rollback", "pragma", "truncate", "grant", "revoke", "replace", "call", "values",
@@ -242,6 +320,22 @@ mod tests {
         assert_eq!(find_filter(Driver::Postgres, "name", "contains", "50%", false), r#"CAST("name" AS TEXT) ILIKE '%50\%%' ESCAPE '\'"#);
         assert_eq!(find_filter(Driver::Mysql, "name", "exact", "o'k", true), "BINARY `name` = 'o''k'");
         assert_eq!(find_filter(Driver::Sqlite, "n", "starts_with", "ab", true), r#"instr("n", 'ab') = 1"#);
+    }
+
+    #[test]
+    fn fragment_coloring() {
+        use SqlPart::*;
+        let parts = |d, s: &'static str| fragment_parts(d, s).into_iter().map(|(r, p)| (&s[r], p)).collect::<Vec<_>>();
+        assert_eq!(parts(Driver::Mysql, "path like 'tritonx/%'"), [("like", Keyword), ("'tritonx/%'", Str)]);
+        assert_eq!(parts(Driver::Mysql, "`a` DESC, b"), [("DESC", Modifier), (",", Delimiter)]);
+        assert_eq!(
+            parts(Driver::Postgres, "lower(t.end) IN ('é', $1) -- x"),
+            [("lower", Function), ("(", Bracket), (".", Delimiter), (")", Bracket), ("IN", Keyword), ("(", Bracket), ("'é'", Str), (",", Delimiter), (")", Bracket), ("-- x", Comment)]
+        );
+        assert_eq!(parts(Driver::Postgres, "last >= 4.5::int"), [(">", Operator), ("=", Operator), ("4.5", Number), ("::", Operator), ("int", Type)]);
+        // half-typed text still colors
+        assert_eq!(parts(Driver::Mysql, "a = 'x"), [("=", Operator), ("'x", Str)]);
+        assert_eq!(parts(Driver::Mysql, ""), []);
     }
 
     #[test]

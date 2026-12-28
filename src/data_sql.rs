@@ -2,11 +2,14 @@
 //! completion (columns, tables, keywords, `@table` mentions) and editor constructors.
 //! OWNER: data agent.
 use std::cell::RefCell;
+use std::ops::Range;
 use std::rc::Rc;
 
 use dbviewer_core::{Driver, SchemaIndex, sqltext};
 use gpui::*;
-use gpui_component::input::{CompletionProvider, EditorState, Rope, RopeExt as _};
+use gpui_component::input::{
+    CompletionProvider, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope, RopeExt as _,
+};
 use lsp_types::{
     CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, Range as LspRange,
     TextEdit,
@@ -202,6 +205,65 @@ impl CompletionProvider for SqlCompletion {
     }
 }
 
+/// Colors a WHERE condition or ORDER BY list. The editor's own SQL grammar only knows whole
+/// statements and leaves such a fragment uncolored.
+struct FragmentHighlighter {
+    ctx: SharedSqlContext,
+    text: String,
+}
+
+/// The theme's syntax name for a part: the color the console gives it.
+fn syntax_name(part: sqltext::SqlPart) -> &'static str {
+    use sqltext::SqlPart as P;
+    match part {
+        P::Keyword => "keyword",
+        P::Modifier => "attribute",
+        P::Boolean => "boolean",
+        P::Type => "type",
+        P::Function => "function",
+        P::Str => "string",
+        P::Number => "number",
+        P::Operator => "operator",
+        P::Bracket => "punctuation.bracket",
+        P::Delimiter => "punctuation.delimiter",
+        P::Comment => "comment",
+    }
+}
+
+impl InputHighlighter for FragmentHighlighter {
+    fn language(&self) -> SharedString {
+        "sql".into()
+    }
+
+    fn update(&mut self, _edit: Option<InputEdit>, text: &Rope, _folding: bool, _window: &mut Window, _cx: &mut Context<EditorState>) {
+        self.text = text.to_string();
+    }
+
+    fn styles(&self, range: &Range<usize>, resolver: &dyn HighlightStyleResolver) -> Vec<(Range<usize>, HighlightStyle)> {
+        let mut out = Vec::new();
+        let mut pos = range.start;
+        for (r, part) in sqltext::fragment_parts(self.ctx.borrow().driver, &self.text) {
+            let (start, end) = (r.start.max(pos), r.end.min(range.end));
+            if start >= end {
+                continue;
+            }
+            if start > pos {
+                out.push((pos..start, HighlightStyle::default()));
+            }
+            out.push((start..end, resolver.style(syntax_name(part)).unwrap_or_default()));
+            pos = end;
+        }
+        if pos < range.end {
+            out.push((pos..range.end, HighlightStyle::default()));
+        }
+        out
+    }
+
+    fn fold_ranges(&self, _text: &Rope) -> Vec<FoldRange> {
+        Vec::new()
+    }
+}
+
 /// A single-line SQL input (WHERE / ORDER BY): highlighted, Enter submits, completion.
 pub fn line_editor(placeholder: &str, ctx: &SharedSqlContext, window: &mut Window, cx: &mut App) -> Entity<EditorState> {
     let placeholder = placeholder.to_string();
@@ -218,6 +280,11 @@ pub fn line_editor(placeholder: &str, ctx: &SharedSqlContext, window: &mut Windo
             .scroll_beyond_last_line(None)
             .searchable(false)
             .placeholder(placeholder);
+        let hl_ctx = ctx.clone();
+        st.set_highlighter_factory(
+            Rc::new(move |_| Some(Box::new(FragmentHighlighter { ctx: hl_ctx.clone(), text: String::new() }) as Box<dyn InputHighlighter>)),
+            cx,
+        );
         st.lsp_mut().completion_provider = Some(Rc::new(SqlCompletion { ctx }));
         st
     })
