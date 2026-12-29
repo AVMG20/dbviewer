@@ -75,13 +75,16 @@ on top, results below, draggable divider.
 - ⌘↵ runs the selection or the statement at the cursor, ⇧⌘↵ everything; several results get tabs.
   The editor keeps its text; edits by the app (format, AI, put back) are one ⌘Z step.
 - **History**: every executed query is kept per console, listed right of the editor (⌘Y hides it;
-  "All" = the whole connection). A click puts a query back: it goes to the statement when it is
-  still in the editor, else adds it at the end. ↑ / ↓ in an empty editor step through it.
+  "All" = the whole connection). The Saved button shows the saved queries of the project there. A click puts a
+  query back: it goes to the statement when it is still in the editor, else adds it at the end.
+  ↑ / ↓ in an empty editor step through it. Right-click names a query (an executed one by saving it).
 - **AI** (⌘\): a small prompt box between the lines at the cursor. It changes the statement at the
   cursor or writes a new one, straight into the editor; the user runs it. `@table` pins
   tables. "Fix with AI" on an error uses the same box.
 - Title: keyword + table of the first run, or a name from the first AI prompt (AiTask::Name with
-  `settings.ai_name_model`, default haiku; "off" uses its first words).
+  `settings.ai_name_model`, default haiku; "off" uses its first words). Right-click on the tab
+  renames it. "Name with AI" in a menu names it right away; the name prompt has a button that fills
+  in the name (`saved_queries.rs`).
 - Saved in ui_state as `rs:console:<conn>:<tab id>` (text, history). Old `rs:thread:…` documents
   are opened as a console: their SQL becomes the history.
 

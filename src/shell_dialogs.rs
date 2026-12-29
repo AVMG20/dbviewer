@@ -85,6 +85,30 @@ fn prompt(
     on_ok: Rc<dyn Fn(String, &mut Window, &mut App)>,
 ) {
     let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).masked(masked).default_value(default));
+    let body = cx.new(|_| PlainField(input.clone())).into();
+    prompt_with(window, cx, title, description, ok_text, input, body, on_ok);
+}
+
+struct PlainField(Entity<InputState>);
+
+impl Render for PlainField {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        crate::shell_widgets::text_input(&self.0)
+    }
+}
+
+/// A prompt for the text of `input`, which `body` shows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn prompt_with(
+    window: &mut Window,
+    cx: &mut App,
+    title: SharedString,
+    description: Option<SharedString>,
+    ok_text: SharedString,
+    input: Entity<InputState>,
+    body: AnyView,
+    on_ok: Rc<dyn Fn(String, &mut Window, &mut App)>,
+) {
     // Enter submits.
     let sub = {
         let on_ok = on_ok.clone();
@@ -114,7 +138,7 @@ fn prompt(
             None => alert,
         };
         alert
-            .child(v_flex().w_full().pt(u(4.)).child(crate::shell_widgets::text_input(&input)))
+            .child(v_flex().w_full().pt(u(4.)).child(body.clone()))
             .ok_text(ok_text.clone())
             .on_ok(move |_, window, cx| {
                 let value = input_ok.read(cx).value().to_string();

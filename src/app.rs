@@ -821,6 +821,12 @@ impl DbApp {
         cx.notify();
     }
 
+    fn rename_console(&mut self, ix: usize, ai: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(TabView::Console(v)) = self.tabs.get(ix).map(|t| &t.view) {
+            v.clone().update(cx, |v, cx| if ai { v.ai_rename(window, cx) } else { v.rename(window, cx) });
+        }
+    }
+
     fn pin_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
         if let Some(t) = self.tabs.get_mut(ix)
             && t.spec.preview
@@ -1185,6 +1191,9 @@ impl DbApp {
         let weak = cx.entity().downgrade();
         let group: SharedString = format!("tab-{ix}").into();
         let preview = tab.spec.preview;
+        let console = matches!(tab.view, TabView::Console(_));
+        // there is SQL to name the console after
+        let has_sql = matches!(&tab.view, TabView::Console(v) if !v.read(cx).name_source(cx).trim().is_empty());
 
         let close = div()
             .id(("tab-close", ix))
@@ -1263,14 +1272,23 @@ impl DbApp {
                 }
             })
             .on_drop(cx.listener(move |this, dragged: &DraggedTab, _, cx| this.move_tab(dragged.ix, ix, cx)))
-            .context_menu(move |menu: PopupMenu, _, _| {
+            .context_menu(move |menu: PopupMenu, _, cx| {
+                let ai = state::settings(cx).ai_enabled;
                 let item = |label: &'static str, f: fn(&mut DbApp, usize, &mut Window, &mut Context<DbApp>)| {
                     let weak = weak.clone();
                     shell_menu::item(label).on_click(move |_, window, cx| {
                         weak.update(cx, |this, cx| f(this, ix, window, cx)).ok();
                     })
                 };
-                shell_menu::menu(menu).item(item("Close", |this, ix, w, cx| this.close_tab(ix, w, cx)).keys("⌘W"))
+                shell_menu::menu(menu)
+                    .when(console, |m| {
+                        m.item(item("Rename…", |this, ix, w, cx| this.rename_console(ix, false, w, cx)).icon(Icon::new(Lucide("pencil"))))
+                            .when(ai, |m| {
+                                m.item(item("Name with AI", |this, ix, w, cx| this.rename_console(ix, true, w, cx)).icon(Icon::new(Lucide("sparkles"))).disabled(!has_sql))
+                            })
+                            .separator()
+                    })
+                    .item(item("Close", |this, ix, w, cx| this.close_tab(ix, w, cx)).keys("⌘W"))
                     .item(item("Close others", |this, ix, w, cx| this.close_many(ix, CloseMany::Others, w, cx)))
                     .item(item("Close to the right", |this, ix, w, cx| this.close_many(ix, CloseMany::Right, w, cx)))
                     .separator()

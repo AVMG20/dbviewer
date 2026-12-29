@@ -20,6 +20,8 @@ use crate::data_dialogs;
 use crate::data_sql::{self, SharedSqlContext};
 use crate::data_ui;
 use crate::grid::{DataGrid, GridEvent};
+use crate::layout::{self, Pane};
+use crate::saved_queries;
 use crate::state;
 use crate::views::ViewEvent;
 
@@ -161,6 +163,8 @@ pub struct ConsoleView {
     /// Executed queries of the whole connection, newest first (loaded when shown).
     pub(crate) conn_history: Vec<HistoryItem>,
     pub(crate) scope: HistoryScope,
+    /// The pane right of the editor lists the saved queries instead of the history.
+    pub(crate) show_saved: bool,
     pub(crate) history_scroll: ScrollHandle,
     /// Index in `history` of the query ↑ / ↓ put into the editor.
     recall: Option<usize>,
@@ -213,6 +217,8 @@ impl ConsoleView {
                     this.edited(cx);
                 }
             }),
+            // the history list shows the saved queries and their names
+            cx.observe(&crate::shell_workspace::ws(cx), |_, _, cx| cx.notify()),
             // typing is saved with a delay: don't lose the tail when the tab or the app closes
             cx.on_release(|this, cx| this.flush(cx)),
             cx.on_app_quit(|this, cx| {
@@ -239,6 +245,7 @@ impl ConsoleView {
             history: Vec::new(),
             conn_history: Vec::new(),
             scope: HistoryScope::Console,
+            show_saved: false,
             history_scroll: ScrollHandle::new(),
             recall: None,
             running: None,
@@ -306,7 +313,7 @@ impl ConsoleView {
     }
 
     /// Dev-only, for screenshots: `DBVIEWER_DEBUG_CONSOLE_SQL` fills the editor,
-    /// `DBVIEWER_DEBUG_KEYS` sends keystrokes ("cmd-enter wait cmd-\\ text:hello"); `drag:x1,y1,x2,y2` drags with the mouse.
+    /// `DBVIEWER_DEBUG_KEYS` sends keystrokes ("cmd-enter wait cmd-\\ text:hello"); `drag:x1,y1,x2,y2` drags with the mouse, `menu:x,y` right-clicks.
     #[cfg(debug_assertions)]
     async fn debug_script(this: WeakEntity<Self>, cx: &mut AsyncWindowContext) {
         if let Ok(sql) = std::env::var("DBVIEWER_DEBUG_CONSOLE_SQL") {
@@ -339,6 +346,23 @@ impl ConsoleView {
                     PlatformInput::MouseUp(MouseUpEvent { button, position: at(1.), click_count: 1, ..Default::default() }),
                 ];
                 for ev in events {
+                    pause(150).await;
+                    cx.update(|window, cx| {
+                        window.dispatch_event(ev, cx);
+                    })
+                    .ok();
+                }
+                continue;
+            }
+            if let Some(d) = step.strip_prefix("menu:") {
+                let n: Vec<f32> = d.split(',').filter_map(|v| v.parse().ok()).collect();
+                let [x, y] = n[..] else { continue };
+                let (position, button) = (point(px(x), px(y)), MouseButton::Right);
+                for ev in [
+                    PlatformInput::MouseMove(MouseMoveEvent { position, ..Default::default() }),
+                    PlatformInput::MouseDown(MouseDownEvent { button, position, click_count: 1, ..Default::default() }),
+                    PlatformInput::MouseUp(MouseUpEvent { button, position, click_count: 1, ..Default::default() }),
+                ] {
                     pause(150).await;
                     cx.update(|window, cx| {
                         window.dispatch_event(ev, cx);
@@ -469,6 +493,31 @@ impl ConsoleView {
         self.save(cx);
     }
 
+    /// What a name of this console is about: its text, or the last query when that is empty.
+    pub fn name_source(&self, cx: &App) -> String {
+        let text = self.text(cx);
+        match self.history.last() {
+            Some(h) if text.trim().is_empty() => h.sql.clone(),
+            _ => text,
+        }
+    }
+
+    /// Asks for a new title.
+    pub fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        saved_queries::prompt_name("Rename console", self.title.clone(), "Rename", self.name_source(cx), window, cx, move |name, _, cx| {
+            weak.update(cx, |this, cx| this.set_title(name.into(), cx)).ok();
+        });
+    }
+
+    /// Titles the console after its SQL with AI, without asking.
+    pub fn ai_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        saved_queries::name_with_ai(self.name_source(cx), window, cx, move |name, _, cx| {
+            weak.update(cx, |this, cx| this.set_title(name.into(), cx)).ok();
+        });
+    }
+
     /// Titles the console from its first AI prompt: the first words right away, then a short
     /// name from Claude (`settings.ai_name_model`, skipped when "off"). The AI name only replaces
     /// the first-words title, never one that changed in the meantime.
@@ -547,32 +596,29 @@ impl ConsoleView {
             window.push_notification("Nothing to save yet", cx);
             return;
         };
-        let weak = cx.entity().downgrade();
-        let name = if self.titled { self.title.clone() } else { SharedString::default() };
-        crate::shell_dialogs::prompt_text(window, cx, "Save query", "Name", name, "Save", move |name, window, cx| {
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return;
-            }
-            let sql = sql.clone();
-            weak.update(cx, |this, cx| {
-                let q = SavedQuery { project_id: this.project_id.clone(), conn_id: this.conn_id.clone(), name: name.clone(), sql, ..Default::default() };
-                let task = state::call(cx, move |core| core.save_query(q));
-                cx.spawn_in(window, async move |_, cx| {
-                    let res = task.await;
-                    cx.update(|window, cx| match res {
-                        Ok(_) => crate::shell_dialogs::notify_ok(window, cx, format!("Saved “{name}”")),
-                        Err(e) => crate::shell_dialogs::notify_error(window, cx, format!("Could not save: {}", e.message)),
-                    })
-                    .ok();
-                })
-                .detach();
-            })
-            .ok();
-        });
+        let name = if self.titled { self.title.to_string() } else { String::new() };
+        saved_queries::save_new(self.new_saved(name, sql), window, cx);
+    }
+
+    /// A saved query of this connection, not stored yet.
+    pub(crate) fn new_saved(&self, name: String, sql: String) -> SavedQuery {
+        SavedQuery { project_id: self.project_id.clone(), conn_id: self.conn_id.clone(), name, sql, ..Default::default() }
     }
 
     // ---- history ---------------------------------------------------------------------------
+
+    /// The History and Saved buttons share the pane right of the editor: the one it shows hides
+    /// it, the other one switches it.
+    pub(crate) fn toggle_list(&mut self, saved: bool, cx: &mut Context<Self>) {
+        if self.show_saved == saved || !layout::visible(Pane::History, cx) {
+            layout::toggle(Pane::History, cx);
+        }
+        if self.show_saved != saved {
+            self.show_saved = saved;
+            self.history_scroll.set_offset(point(px(0.), px(0.)));
+        }
+        cx.notify();
+    }
 
     pub(crate) fn set_scope(&mut self, scope: HistoryScope, cx: &mut Context<Self>) {
         self.scope = scope;
@@ -599,7 +645,17 @@ impl ConsoleView {
         .detach();
     }
 
-    /// Puts an executed query back: goes to it when it is still in the editor, else adds it
+    /// The saved queries of the project: those of this connection first, each with the name of
+    /// its connection.
+    pub(crate) fn saved_queries(&self, cx: &App) -> Vec<(SavedQuery, String)> {
+        let ws = crate::shell_workspace::ws(cx);
+        let ws = ws.read(cx);
+        let mut list: Vec<_> = ws.saved.iter().map(|q| (q.clone(), ws.conn(&q.conn_id).map(|c| c.name.clone()).unwrap_or_default())).collect();
+        list.sort_by_key(|(q, _)| q.conn_id != self.conn_id);
+        list
+    }
+
+    /// Puts an executed or saved query back: goes to it when it is still in the editor, else adds it
     /// at the end.
     pub(crate) fn put_back(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         let doc = self.text(cx);

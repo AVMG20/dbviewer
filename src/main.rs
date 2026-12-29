@@ -21,6 +21,7 @@ mod shell_menu;
 mod shell_widgets;
 mod shell_workspace;
 mod sidebar;
+mod saved_queries;
 mod screenshot;
 mod state;
 mod structure_view;

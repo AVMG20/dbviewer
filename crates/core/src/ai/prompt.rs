@@ -783,7 +783,7 @@ pub(crate) fn plan_tables_text(tables: &[(String, i64, Vec<Index>, Vec<String>)]
 
 pub(crate) fn name_messages(text: &str) -> Vec<Message> {
     let s = "Reply with only a 2 to 5 word title in sentence case for this database question or query, like \"Paid orders per month\". No quotes, no period.";
-    vec![sys(s), user(truncate_text(text.trim(), 600))]
+    vec![sys(s), user(truncate_text(text.trim(), 3000))]
 }
 
 pub(crate) fn summarize_messages(prompt: &str, sql: &str, rows: &str) -> Vec<Message> {

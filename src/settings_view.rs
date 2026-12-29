@@ -235,7 +235,7 @@ impl Render for SettingsView {
                 cx,
             ))
             .child(row("Sidebar", Some("⌘B"), pane_switch("show-sidebar", Pane::Sidebar, cx), cx))
-            .child(row("Executed queries", Some("The list next to the console editor (⌘Y)"), pane_switch("show-history", Pane::History, cx), cx))
+            .child(row("History and saved queries", Some("The list next to the console editor (⌘Y)"), pane_switch("show-history", Pane::History, cx), cx))
             .child(row(
                 "Default sizes",
                 Some("Drag a divider to resize a pane, double-click it to reset only that pane"),

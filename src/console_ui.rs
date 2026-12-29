@@ -1,21 +1,24 @@
 //! Rendering of the console: toolbar, editor with the history list and the inline AI prompt,
 //! and the results pane. OWNER: data agent.
-use dbviewer_core::Driver;
+use dbviewer_core::{Driver, SavedQuery};
 use dbviewer_core::copy::CopyFormat;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, Escape, IndentInline, MoveDown, MoveUp};
-use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
-use gpui_component::tooltip::Tooltip;
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, h_flex, v_flex};
 
+use crate::assets::Lucide;
 use crate::console_model::*;
 use crate::console_view::*;
 use crate::data_ui::{self, DIcon};
 use crate::layout::{self, Pane};
+use crate::saved_queries::{self, same_query};
+use crate::shell_menu;
+use crate::state;
 use crate::theme::u;
 
 const PROMPT_W: Pixels = px(680.);
@@ -47,7 +50,7 @@ impl ConsoleView {
             .on_action(cx.listener(|this, _: &AskAi, window, cx| this.toggle_prompt(window, cx)))
             .on_action(cx.listener(|this, _: &FormatSql, window, cx| this.format(window, cx)))
             .on_action(cx.listener(|this, _: &SaveQuery, window, cx| this.save_query(window, cx)))
-            .on_action(cx.listener(|_, _: &ToggleHistory, _, cx| layout::toggle(Pane::History, cx)))
+            .on_action(cx.listener(|this, _: &ToggleHistory, _, cx| this.toggle_list(false, cx)))
             .on_action(cx.listener(|this, _: &FocusEditor, window, cx| this.focus_editor(window, cx)))
             .child(toolbar)
             // both sides can shrink to their minimum: a size from a larger window still fits
@@ -91,6 +94,7 @@ impl ConsoleView {
                 .on_click(cx.listener(|this, _, window, cx| this.run_statement(window, cx))),
         };
         let busy = self.running.is_some();
+        let list_shown = layout::visible(Pane::History, cx);
         let action = |id: &'static str, icon: DIcon, label: &'static str, tip: &'static str| Button::new(id).small().ghost().icon(Icon::new(icon)).label(label).tooltip(tip);
         let schema_label = match (self.schema.is_empty(), self.driver) {
             (false, _) => self.schema.clone(),
@@ -127,9 +131,14 @@ impl ConsoleView {
                 }),
             )
             .child(
+                action("saved", DIcon::Bookmark, "Saved", "Saved queries of this project")
+                    .selected(list_shown && self.show_saved)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_list(true, cx))),
+            )
+            .child(
                 action("history", DIcon::Clock, "History", "Executed queries (⌘Y)")
-                    .selected(layout::visible(Pane::History, cx))
-                    .on_click(cx.listener(|_, _, _, cx| layout::toggle(Pane::History, cx))),
+                    .selected(list_shown && !self.show_saved)
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_list(false, cx))),
             )
             .into_any_element()
     }
@@ -302,22 +311,40 @@ impl ConsoleView {
             Button::new(id).xsmall().ghost().label(label).tooltip(tip).selected(self.scope == s).on_click(cx.listener(move |this, _, _, cx| this.set_scope(s, cx)))
         };
         let now = now_secs();
+        let saved = self.saved_queries(cx);
+        let executed = |h: &HistoryItem| {
+            let failed = !h.error.is_empty();
+            let what = if failed { h.error.lines().next().unwrap_or("").to_string() } else { h.summary.clone() };
+            let meta = [what, ago(h.at, now)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+            // an executed query that is saved too shows its name
+            let saved = saved.iter().find(|(q, _)| same_query(q, &self.conn_id, &h.sql)).map(|(q, _)| (q.id.clone(), q.name.clone()));
+            HistoryRow { saved, sql: h.sql.clone(), meta, failed }
+        };
         // newest first
-        let items: Vec<&HistoryItem> = match self.scope {
-            HistoryScope::Console => self.history.iter().rev().collect(),
-            HistoryScope::Connection => self.conn_history.iter().collect(),
+        let items: Vec<HistoryRow> = match self.scope {
+            _ if self.show_saved => saved
+                .iter()
+                .map(|(q, conn)| HistoryRow { saved: Some((q.id.clone(), q.name.clone())), sql: q.sql.clone(), meta: conn.clone(), failed: false })
+                .collect(),
+            HistoryScope::Console => self.history.iter().rev().map(executed).collect(),
+            HistoryScope::Connection => self.conn_history.iter().map(executed).collect(),
+        };
+        let empty_text = if self.show_saved {
+            "Queries you save (⌘S) are kept here. Click one to put it in the editor."
+        } else {
+            "Queries you run are kept here. Click one to put it back."
         };
         let busy = self.running.is_some();
+        let weak = cx.entity().downgrade();
         let empty = items.is_empty();
         let rows: Vec<AnyElement> = items
             .into_iter()
             .enumerate()
-            .map(|(i, h)| {
+            .map(|(i, HistoryRow { saved, sql, meta, failed })| {
                 let hover = theme.list_hover;
-                let (put, run) = (h.sql.clone(), h.sql.clone());
-                let failed = !h.error.is_empty();
-                let what = if failed { h.error.lines().next().unwrap_or("").to_string() } else { h.summary.clone() };
-                let meta = [what, ago(h.at, now)].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                let (put, run, menu_sql) = (sql.clone(), sql.clone(), sql.clone());
+                let (saved_id, name) = saved.unzip();
+                let weak = weak.clone();
                 let group = SharedString::from(format!("hist-{i}"));
                 v_flex()
                     .id(("hist", i))
@@ -331,9 +358,11 @@ impl ConsoleView {
                     .border_color(theme.border.opacity(0.6))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .child(div().w_full().line_clamp(2).font_family(theme.mono_font_family.clone()).text_size(u(12.)).child(h.sql.split_whitespace().collect::<Vec<_>>().join(" ")))
-                    .child(div().w_full().truncate().text_size(u(11.5)).text_color(if failed { theme.red_light } else { theme.muted_foreground }).child(meta))
-                    .tooltip(|window, cx| Tooltip::new("Put back in the editor").build(window, cx))
+                    .children(name.map(|n| div().w_full().truncate().text_size(u(12.5)).child(n)))
+                    .child(div().w_full().line_clamp(2).font_family(theme.mono_font_family.clone()).text_size(u(12.)).child(sql.split_whitespace().collect::<Vec<_>>().join(" ")))
+                    .when(!meta.is_empty(), |el| {
+                        el.child(div().w_full().truncate().text_size(u(11.5)).text_color(if failed { theme.red_light } else { theme.muted_foreground }).child(meta))
+                    })
                     .on_click(cx.listener(move |this, _, window, cx| this.put_back(&put, window, cx)))
                     .when(!busy, |el| {
                         el.child(
@@ -346,6 +375,7 @@ impl ConsoleView {
                             ),
                         )
                     })
+                    .context_menu(move |menu, _, cx| history_menu(menu, weak.clone(), saved_id.clone(), menu_sql.clone(), cx))
                     .into_any_element()
             })
             .collect();
@@ -354,18 +384,20 @@ impl ConsoleView {
             .w(layout::size_of(Pane::History, window, cx))
             .min_w(Pane::History.min())
             .h_full()
-            .child(
-                h_flex()
-                    .h(u(34.))
-                    .flex_none()
-                    .px(u(6.))
-                    .gap_0p5()
-                    .items_center()
-                    .border_b_1()
-                    .border_color(theme.border)
-                    .child(scope("hist-console", "This console", "Queries executed in this console", HistoryScope::Console))
-                    .child(scope("hist-conn", "All", "Queries executed on this connection", HistoryScope::Connection)),
-            )
+            .when(!self.show_saved, |el| {
+                el.child(
+                    h_flex()
+                        .h(u(34.))
+                        .flex_none()
+                        .px(u(6.))
+                        .gap_0p5()
+                        .items_center()
+                        .border_b_1()
+                        .border_color(theme.border)
+                        .child(scope("hist-console", "This console", "Queries executed in this console", HistoryScope::Console))
+                        .child(scope("hist-conn", "All", "Queries executed on this connection", HistoryScope::Connection)),
+                )
+            })
             .child(
                 v_flex()
                     .id("hist-list")
@@ -374,7 +406,7 @@ impl ConsoleView {
                     .w_full()
                     .overflow_y_scroll()
                     .track_scroll(&self.history_scroll)
-                    .when(empty, |el| el.child(div().p(u(12.)).text_size(u(12.5)).child(data_ui::muted("Queries you run are kept here. Click one to put it back.", cx))))
+                    .when(empty, |el| el.child(div().p(u(12.)).text_size(u(12.5)).child(data_ui::muted(empty_text, cx))))
                     .children(rows),
             )
             .child(layout::divider(Pane::History))
@@ -529,6 +561,51 @@ impl ConsoleView {
 
 /// Errors that need a password, not a SQL fix ("connection … needs a password"). Raised before
 /// any statement is sent; "Connect…" then runs the SQL again.
+/// A query in the history list.
+struct HistoryRow {
+    /// (id, name) when it is a saved query.
+    saved: Option<(String, String)>,
+    sql: String,
+    meta: String,
+    failed: bool,
+}
+
+/// Right-click menu of a query in the history list. An executed query gets a name by saving it.
+fn history_menu(menu: PopupMenu, view: WeakEntity<ConsoleView>, saved_id: Option<String>, sql: String, cx: &App) -> PopupMenu {
+    let label = if saved_id.is_some() { "Rename…" } else { "Name…" };
+    let new_query = {
+        let sql = sql.clone();
+        move |cx: &App| view.read_with(cx, |this, _| this.new_saved(String::new(), sql.clone())).ok()
+    };
+    let rename = {
+        let (id, new_query) = (saved_id.clone(), new_query.clone());
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| match &id {
+            Some(id) => saved_queries::rename(id, window, cx),
+            None => {
+                if let Some(q) = new_query(cx) {
+                    saved_queries::save_new(q, window, cx);
+                }
+            }
+        }
+    };
+    let ai_name = {
+        let id = saved_id.clone().unwrap_or_default();
+        move |_: &ClickEvent, window: &mut Window, cx: &mut App| {
+            if let Some(q) = new_query(cx) {
+                saved_queries::ai_name(SavedQuery { id: id.clone(), ..q }, window, cx);
+            }
+        }
+    };
+    let copy = sql.clone();
+    shell_menu::menu(menu)
+        .item(shell_menu::item(label).icon(Icon::new(Lucide("pencil"))).on_click(rename))
+        .when(state::settings(cx).ai_enabled, |m| m.item(shell_menu::item("Name with AI").icon(Icon::new(Lucide("sparkles"))).on_click(ai_name)))
+        .item(shell_menu::item("Copy SQL").icon(Icon::new(Lucide("clipboard-copy"))).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
+        .when_some(saved_id.clone(), |m, id| {
+            m.separator().item(shell_menu::item("Delete saved query…").icon(Icon::new(Lucide("trash"))).danger().on_click(move |_, window, cx| saved_queries::delete(&id, window, cx)))
+        })
+}
+
 fn is_password_error(msg: &str) -> bool {
     msg.contains("needs a password") || msg.contains("password of") && msg.contains("is not saved")
 }

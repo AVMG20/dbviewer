@@ -1,18 +1,18 @@
 //! Sidebar: connections of the current project as a lazy tree (connection → schemas → tables /
-//! views → columns), filter, keyboard navigation, context menus, drag to reorder, saved queries.
+//! views → columns), filter, keyboard navigation, context menus, drag to reorder.
 //! OWNER: shell agent.
 use crate::actions::{
     CollapseSelected, ExpandSelected, FilterSidebar, OpenSelected, OpenSelectedStructure, SelectNext, SelectPrev,
 };
 use crate::assets::Lucide;
-use crate::shell_dialogs::{confirm, ensure_connected, notify_error, prompt_text};
+use crate::shell_dialogs::{confirm, ensure_connected, notify_error};
 use crate::shell_fuzzy;
 use crate::shell_menu;
 use crate::shell_widgets::{compact_count, dot, icon_button, ring};
 use crate::shell_workspace::{self, WsEvent};
 use crate::state;
 use crate::theme::{conn_color, u, ui};
-use dbviewer_core::{Column, ConnectionConfig, Driver, SavedQuery, SchemaInfo, Table, TableKind, TableRef};
+use dbviewer_core::{Column, ConnectionConfig, Driver, SchemaInfo, Table, TableKind, TableRef};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::input::{Input, InputEvent, InputState, MoveDown};
@@ -45,8 +45,6 @@ pub enum Key {
     Table(String, String, String),
     Column(String, String, String, String),
     Msg(String, usize),
-    SavedHeader,
-    Saved(String),
 }
 
 impl Key {
@@ -100,8 +98,6 @@ enum RowKind {
     Table(TableKind),
     Column { pk: bool, fk: bool },
     Msg { error: bool },
-    SavedHeader,
-    Saved,
 }
 
 #[derive(Clone)]
@@ -733,39 +729,6 @@ impl Sidebar {
             }
         }
 
-        // Saved queries.
-        let saved: Vec<&SavedQuery> = ws
-            .saved
-            .iter()
-            .filter(|s| !filtering || shell_fuzzy::contains(&q, &s.name).is_some())
-            .collect();
-        if !saved.is_empty() {
-            let open = !self.expanded.contains(&Key::SavedHeader) || filtering;
-            rows.push(Row {
-                key: Key::SavedHeader,
-                depth: 0,
-                label: "Saved queries".into(),
-                kind: RowKind::SavedHeader,
-                expanded: open,
-                expandable: true,
-                detail: Some(saved.len().to_string().into()),
-                positions: Vec::new(),
-            });
-            if open {
-                for s in saved {
-                    rows.push(Row {
-                        key: Key::Saved(s.id.clone()),
-                        depth: 0,
-                        label: s.name.clone().into(),
-                        kind: RowKind::Saved,
-                        expanded: false,
-                        expandable: false,
-                        detail: ws.conn(&s.conn_id).map(|c| c.name.clone().into()),
-                        positions: if filtering { shell_fuzzy::contains(&q, &s.name).map(|m| m.1).unwrap_or_default() } else { Vec::new() },
-                    });
-                }
-            }
-        }
         if filtering && rows.len() == 1 {
             rows.push(muted_msg(next_msg(""), 0, "No matches in the open connections".into(), false));
         }
@@ -825,8 +788,8 @@ impl Sidebar {
                     self.expanded.remove(key);
                 }
             }
-            // Groups and saved queries are expanded by default: the set holds collapsed ones.
-            Key::Group(..) | Key::SavedHeader => {
+            // Groups are expanded by default: the set holds collapsed ones.
+            Key::Group(..) => {
                 if expand {
                     self.expanded.remove(key);
                 } else {
@@ -873,7 +836,6 @@ impl Sidebar {
                     cx.emit(SidebarEvent::OpenTable { table, preview: !permanent, focus: permanent });
                 }
             }
-            Key::Saved(id) => self.open_saved(id, cx),
             Key::Conn(id) => {
                 if !self.expanded.contains(key) {
                     self.expand_conn(id.clone(), window, cx);
@@ -885,20 +847,6 @@ impl Sidebar {
             _ => self.toggle(key, window, cx),
         }
         cx.notify();
-    }
-
-    fn open_saved(&mut self, id: &str, cx: &mut Context<Self>) {
-        let ws = shell_workspace::ws(cx);
-        let ws = ws.read(cx);
-        let Some(q) = ws.saved.iter().find(|s| s.id == id) else { return };
-        let conn_id = if q.conn_id.is_empty() || ws.conn(&q.conn_id).is_none() {
-            ws.connections.iter().find(|c| ws.is_connected(&c.id)).or(ws.connections.first()).map(|c| c.id.clone())
-        } else {
-            Some(q.conn_id.clone())
-        };
-        if let Some(conn_id) = conn_id {
-            cx.emit(SidebarEvent::OpenConsole { conn_id, schema: String::new(), sql: Some(q.sql.clone()) });
-        }
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -1043,52 +991,6 @@ impl Sidebar {
         .detach();
     }
 
-    fn rename_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(q) = shell_workspace::ws(cx).read(cx).saved.iter().find(|s| s.id == id).cloned() else { return };
-        let name = q.name.clone();
-        prompt_text(window, cx, "Rename saved query", "Name", name, "Rename", move |name, window, cx| {
-            let name = name.trim().to_string();
-            if name.is_empty() {
-                return;
-            }
-            // the current copy: the query may have been edited while the prompt was open
-            let mut q = shell_workspace::ws(cx).read(cx).saved.iter().find(|s| s.id == q.id).cloned().unwrap_or_else(|| q.clone());
-            q.name = name;
-            let task = state::call(cx, move |core| core.save_query(q));
-            window
-                .spawn(cx, async move |cx| {
-                    let res = task.await;
-                    cx.update(|window, cx| match res {
-                        Ok(_) => shell_workspace::ws(cx).update(cx, |ws, cx| ws.reload(cx)),
-                        Err(e) => notify_error(window, cx, e.message),
-                    })
-                    .ok();
-                })
-                .detach();
-        });
-    }
-
-    fn delete_saved(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(q) = shell_workspace::ws(cx).read(cx).saved.iter().find(|s| s.id == id).cloned() else { return };
-        let id = id.to_string();
-        confirm(window, cx, "Delete saved query", format!("Delete “{}”?", q.name), "Delete", true, move |window, cx| {
-            let task = {
-                let id = id.clone();
-                state::call(cx, move |core| core.delete_saved_query(&id))
-            };
-            window
-                .spawn(cx, async move |cx| {
-                    let res = task.await;
-                    cx.update(|window, cx| match res {
-                        Ok(_) => shell_workspace::ws(cx).update(cx, |ws, cx| ws.reload(cx)),
-                        Err(e) => notify_error(window, cx, e.message),
-                    })
-                    .ok();
-                })
-                .detach();
-        });
-    }
-
     fn drop_conn(&mut self, dragged: &str, before: &str, cx: &mut Context<Self>) {
         if dragged == before {
             return;
@@ -1206,13 +1108,6 @@ impl Sidebar {
                 .item(item("Copy name", Some(Icon::new(Lucide("clipboard-copy"))), Box::new(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone())))))
                 .item(item("Refresh", Some(Icon::new(IconName::RefreshCw)), Box::new(move |this, _, cx| this.load_tables(id5.clone(), s5.clone(), true, cx))))
             }
-            Key::Saved(id) => {
-                let (i1, i2, i3) = (id.clone(), id.clone(), id.clone());
-                menu.item(item("Open in console", Some(Icon::new(IconName::SquareTerminal)), Box::new(move |this, _, cx| this.open_saved(&i1, cx))))
-                    .item(item("Rename…", Some(Icon::new(Lucide("pencil"))), Box::new(move |this, w, cx| this.rename_saved(&i2, w, cx))))
-                    .separator()
-                    .item(item("Delete…", Some(Icon::new(Lucide("trash"))), Box::new(move |this, w, cx| this.delete_saved(&i3, w, cx))).danger())
-            }
             Key::ConnHeader => menu.item(item("New connection…", Some(Icon::new(IconName::Plus)), Box::new(|_, w, cx| crate::connection_dialog::open(None, w, cx))).keys("⌘N")),
             _ => menu,
         }
@@ -1233,10 +1128,10 @@ impl Sidebar {
             RowKind::Conn { connected, .. } if !connected => c.muted,
             RowKind::Msg { error: true } => c.danger,
             RowKind::Msg { .. } | RowKind::Group | RowKind::Others => c.muted,
-            RowKind::Header | RowKind::SavedHeader => c.muted,
+            RowKind::Header => c.muted,
             _ => c.text,
         };
-        let header = matches!(row.kind, RowKind::Header | RowKind::SavedHeader);
+        let header = matches!(row.kind, RowKind::Header);
         let id = ElementId::Name(format!("sb-{ix}").into());
 
         let chevron = |expanded: bool| {
@@ -1271,7 +1166,7 @@ impl Sidebar {
 
         // Leading chevron / spacer.
         let leading_chevron = match &row.kind {
-            RowKind::Conn { .. } | RowKind::Schema | RowKind::Others | RowKind::Group | RowKind::SavedHeader => Some(row.expanded),
+            RowKind::Conn { .. } | RowKind::Schema | RowKind::Others | RowKind::Group => Some(row.expanded),
             _ => None,
         };
         match (&row.kind, leading_chevron) {
@@ -1295,13 +1190,11 @@ impl Sidebar {
                         })),
                 );
             }
-            (_, Some(expanded)) if !matches!(row.kind, RowKind::Group | RowKind::SavedHeader) => {
+            (_, Some(expanded)) if !matches!(row.kind, RowKind::Group) => {
                 el = el.child(chevron(expanded));
             }
-            (RowKind::Column { .. }, _) | (RowKind::Saved, _) | (RowKind::Msg { .. }, _) => {
-                if !matches!(row.kind, RowKind::Saved) {
-                    el = el.child(div().w(u(12.)).flex_none());
-                }
+            (RowKind::Column { .. }, _) | (RowKind::Msg { .. }, _) => {
+                el = el.child(div().w(u(12.)).flex_none());
             }
             _ => {}
         }
@@ -1334,7 +1227,6 @@ impl Sidebar {
                     Icon::new(Lucide("circle-small")).size(u(12.)).text_color(c.placeholder)
                 });
             }
-            RowKind::Saved => el = el.child(Icon::new(Lucide("bookmark")).size(u(14.)).text_color(c.muted)),
             _ => {}
         }
 
@@ -1437,11 +1329,6 @@ impl Sidebar {
             let double = ev.click_count() >= 2;
             match &k {
                 Key::Table(..) | Key::Column(..) => this.open_key(&k, double, false, window, cx),
-                Key::Saved(_) => {
-                    if double {
-                        this.open_key(&k, true, false, window, cx)
-                    }
-                }
                 Key::Conn(_) => {
                     if !double {
                         this.toggle(&k, window, cx)
