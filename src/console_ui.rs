@@ -14,6 +14,7 @@ use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, 
 use crate::assets::Lucide;
 use crate::console_model::*;
 use crate::console_view::*;
+use crate::data_sql;
 use crate::data_ui::{self, DIcon};
 use crate::layout::{self, Pane};
 use crate::saved_queries::{self, same_query};
@@ -28,7 +29,7 @@ const PROMPT_GAP: Pixels = px(5.);
 impl ConsoleView {
     pub(crate) fn render_console(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let bg = cx.theme().background;
-        let toolbar = self.render_toolbar(cx);
+        let toolbar = self.render_toolbar(window, cx);
         let editor = self.render_editor(window, cx);
         let history = layout::visible(Pane::History, cx).then(|| self.render_history(window, cx));
         let results = self.render_results(cx);
@@ -75,7 +76,7 @@ impl ConsoleView {
             .into_any_element()
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let run = match &self.running {
             Some(r) => Button::new("stop")
@@ -95,7 +96,11 @@ impl ConsoleView {
         };
         let busy = self.running.is_some();
         let list_shown = layout::visible(Pane::History, cx);
+        // a narrow console has no room for all the labels
+        let sidebar = if layout::visible(Pane::Sidebar, cx) { layout::size_of(Pane::Sidebar, window, cx) } else { px(0.) };
+        let narrow = window.viewport_size().width - sidebar < u(760.).to_pixels(window.rem_size());
         let action = |id: &'static str, icon: DIcon, label: &'static str, tip: &'static str| Button::new(id).small().ghost().icon(Icon::new(icon)).label(label).tooltip(tip);
+        let minor = |id: &'static str, icon: DIcon, label: &'static str, tip: &'static str| if narrow { data_ui::icon_button(id, icon, tip) } else { action(id, icon, label, tip) };
         let schema_label = match (self.schema.is_empty(), self.driver) {
             (false, _) => self.schema.clone(),
             (true, Driver::Sqlite) => "main".to_string(),
@@ -114,8 +119,8 @@ impl ConsoleView {
             .child(action("run-all", DIcon::Rows, "Run all", "Run every statement (⇧⌘↵)").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.run_all(window, cx))))
             .child(data_ui::vsep(cx).mx_1())
             .child(action("ask-ai", DIcon::Sparkles, "Ask AI", "Write or change SQL with AI (⌘\\)").on_click(cx.listener(|this, _, window, cx| this.toggle_prompt(window, cx))))
-            .child(action("format", DIcon::Braces, "Format", "Format the selection, or everything (⌥⇧F)").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
-            .child(action("explain", DIcon::ListTree, "Explain", "Show the plan of the statement at the cursor").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.run_explain(window, cx))))
+            .child(minor("format", DIcon::Braces, "Format", "Format the selection, or everything (⌥⇧F)").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
+            .child(minor("explain", DIcon::ListTree, "Explain", "Show the plan of the statement at the cursor").disabled(busy).on_click(cx.listener(|this, _, window, cx| this.run_explain(window, cx))))
             .child(action("save", DIcon::Bookmark, "Save", "Save the statement at the cursor, or the selection (⌘S)").on_click(cx.listener(|this, _, window, cx| this.save_query(window, cx))))
             .child(div().flex_1().min_w_0())
             .child(
@@ -358,8 +363,8 @@ impl ConsoleView {
                     .border_color(theme.border.opacity(0.6))
                     .cursor_pointer()
                     .hover(move |s| s.bg(hover))
-                    .children(name.map(|n| div().w_full().truncate().text_size(u(12.5)).child(n)))
-                    .child(div().w_full().line_clamp(2).font_family(theme.mono_font_family.clone()).text_size(u(12.)).child(sql.split_whitespace().collect::<Vec<_>>().join(" ")))
+                    .children(name.map(|n| div().w_full().pb(u(1.)).truncate().text_size(u(14.)).font_weight(FontWeight::MEDIUM).child(n)))
+                    .child(div().w_full().line_clamp(2).text_ellipsis().font_family(theme.mono_font_family.clone()).text_size(u(12.)).opacity(0.7).child(data_sql::one_line_sql(self.driver, &sql, cx)))
                     .when(!meta.is_empty(), |el| {
                         el.child(div().w_full().truncate().text_size(u(11.5)).text_color(if failed { theme.red_light } else { theme.muted_foreground }).child(meta))
                     })

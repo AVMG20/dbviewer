@@ -175,6 +175,16 @@ const FRAGMENT_KEYWORDS: &[&str] = &[
 /// byte ranges. Works on tokens, so it also holds for text that is no complete statement, which a
 /// SQL grammar only sees as an error. Names and parameters are not listed.
 pub fn fragment_parts(driver: Driver, sql: &str) -> Vec<(std::ops::Range<usize>, SqlPart)> {
+    colored_parts(driver, sql, false)
+}
+
+/// Like `fragment_parts` for whole statements (they may be cut off). These have more keywords,
+/// which in a condition are rather column names (`comment = 'x'`).
+pub fn statement_parts(driver: Driver, sql: &str) -> Vec<(std::ops::Range<usize>, SqlPart)> {
+    colored_parts(driver, sql, true)
+}
+
+fn colored_parts(driver: Driver, sql: &str, statement: bool) -> Vec<(std::ops::Range<usize>, SqlPart)> {
     use sqltok::Kind;
     let toks = sqltok::tokenize(driver, sql).tokens;
     let mut out = Vec::new();
@@ -211,6 +221,10 @@ pub fn fragment_parts(driver: Driver, sql: &str) -> Vec<(std::ops::Range<usize>,
                 "first" | "last" if prev.is_some_and(|p| p.is("nulls")) => Some(SqlPart::Modifier),
                 "interval" if next.is_some_and(|n| matches!(n.kind, Kind::Str | Kind::Number)) => Some(SqlPart::Type),
                 w if FRAGMENT_KEYWORDS.contains(&w) => Some(SqlPart::Keyword),
+                w if statement && prev.is_none_or(|p| p.text == ";") && SQL_START.contains(&w) => Some(SqlPart::Keyword),
+                "left" | "right" | "full" if statement && next.is_some_and(|n| n.is("join") || n.is("outer")) => Some(SqlPart::Keyword),
+                // after a CTE these don't start the statement: `WITH x AS (…) UPDATE t SET …`
+                "insert" | "into" | "update" | "delete" | "set" | "values" | "recursive" if statement => Some(SqlPart::Keyword),
                 _ if prev.is_some_and(|p| p.text == "::") => Some(SqlPart::Type),
                 _ if next.is_some_and(|n| n.text == "(") => Some(SqlPart::Function),
                 _ => None,
@@ -336,6 +350,14 @@ mod tests {
         // half-typed text still colors
         assert_eq!(parts(Driver::Mysql, "a = 'x"), [("=", Operator), ("'x", Str)]);
         assert_eq!(parts(Driver::Mysql, ""), []);
+    }
+
+    #[test]
+    fn statement_coloring() {
+        let words = |s: &'static str| statement_parts(Driver::Mysql, s).into_iter().filter(|(_, p)| *p == SqlPart::Keyword).map(|(r, _)| &s[r]).collect::<Vec<_>>();
+        assert_eq!(words("WITH c AS (SELECT left(a, 1) FROM t LEFT JOIN u"), ["WITH", "AS", "SELECT", "FROM", "LEFT", "JOIN"]);
+        assert_eq!(words("UPDATE t SET comment = 'x'"), ["UPDATE", "SET"]);
+        assert_eq!(fragment_parts(Driver::Mysql, "comment = 1").len(), 2);
     }
 
     #[test]

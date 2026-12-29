@@ -7,6 +7,7 @@ use std::rc::Rc;
 
 use dbviewer_core::{Driver, SchemaIndex, sqltext};
 use gpui::*;
+use gpui_component::ActiveTheme as _;
 use gpui_component::input::{
     CompletionProvider, EditorState, FoldRange, HighlightStyleResolver, InputEdit, InputHighlighter, Rope, RopeExt as _,
 };
@@ -230,6 +231,40 @@ fn syntax_name(part: sqltext::SqlPart) -> &'static str {
     }
 }
 
+/// The start of `sql` on one line (whitespace collapsed) with its colored parts, for lists.
+fn one_line(driver: Driver, sql: &str) -> (String, Vec<(Range<usize>, sqltext::SqlPart)>) {
+    /// More than a list row shows; the lists are drawn on every keystroke.
+    const MAX: usize = 400;
+    let sql = sql.trim();
+    let sql = sql.char_indices().nth(MAX).map_or(sql, |(i, _)| &sql[..i]);
+    // colored before collapsing: a `--` comment ends at its line break
+    let mut parts = sqltext::statement_parts(driver, sql);
+    let mut out = String::with_capacity(sql.len());
+    // the length of `out` at every byte of `sql`
+    let mut at = vec![0; sql.len() + 1];
+    for (i, c) in sql.char_indices() {
+        at[i] = out.len();
+        if !c.is_whitespace() {
+            out.push(c);
+        } else if !out.ends_with(' ') {
+            out.push(' ');
+        }
+    }
+    at[sql.len()] = out.len();
+    for (r, _) in &mut parts {
+        *r = at[r.start]..at[r.end];
+    }
+    (out, parts)
+}
+
+/// `sql` on one line in the editor's colors, for lists.
+pub fn one_line_sql(driver: Driver, sql: &str, cx: &App) -> StyledText {
+    let theme = &cx.theme().highlight_theme;
+    let (text, parts) = one_line(driver, sql);
+    let styles: Vec<_> = parts.into_iter().filter(|(r, _)| !r.is_empty()).filter_map(|(r, part)| Some((r, theme.style(syntax_name(part))?))).collect();
+    StyledText::new(text).with_highlights(styles)
+}
+
 impl InputHighlighter for FragmentHighlighter {
     fn language(&self) -> SharedString {
         "sql".into()
@@ -352,6 +387,21 @@ pub fn where_is_prose(text: &str, columns: &[String]) -> bool {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn one_line_keeps_the_colors_in_place() {
+        use sqltext::SqlPart::*;
+        let colored = |s: &str| {
+            let (text, parts) = one_line(Driver::Mysql, s);
+            let parts = parts.into_iter().map(|(r, p)| (text[r].to_string(), p)).collect::<Vec<_>>();
+            (text, parts)
+        };
+        let (text, parts) = colored("  SELECT -- é  all\n\n    'a  b'\nFROM t ");
+        assert_eq!(text, "SELECT -- é all 'a b' FROM t");
+        assert_eq!(parts, [("SELECT".into(), Keyword), ("-- é all".into(), Comment), ("'a b'".into(), Str), ("FROM".into(), Keyword)]);
+        // cut off inside a string of multi-byte characters
+        assert_eq!(colored(&format!("SELECT '{}'", "é".repeat(500))).1.len(), 2);
+    }
 
     #[test]
     fn word_starts() {
