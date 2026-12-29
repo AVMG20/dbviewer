@@ -47,6 +47,8 @@ pub struct ConsoleDoc {
     pub sql: String,
     /// Executed queries, oldest first.
     pub history: Vec<HistoryItem>,
+    /// Ids of the saved queries put into this console, the last one at the end.
+    pub linked: Vec<String>,
 }
 
 pub fn console_key(conn_id: &str, id: &str) -> String {
@@ -90,6 +92,12 @@ pub fn push_history(history: &mut Vec<HistoryItem>, mut item: HistoryItem) {
     if history.len() > MAX_HISTORY {
         history.drain(..history.len() - MAX_HISTORY);
     }
+}
+
+/// Whether a query matches the search above the history: every word is in its name or SQL.
+pub fn matches_search(search: &str, name: &str, sql: &str) -> bool {
+    let (name, sql) = (name.to_lowercase(), sql.to_lowercase());
+    search.to_lowercase().split_whitespace().all(|w| name.contains(w) || sql.contains(w))
 }
 
 pub fn now_secs() -> i64 {
@@ -408,6 +416,13 @@ mod tests {
         assert_eq!(sqltext::split_statements(PG, &out).len(), sqltext::split_statements(PG, &doc).len() + 1, "{out}");
         out.insert(ins.caret, '|');
         out
+    }
+
+    #[test]
+    fn search_matches_every_word() {
+        let hit = |search| matches_search(search, "Orders by Coupon", "SELECT * FROM sales_order");
+        assert!(hit("") && hit("  ") && hit("coupon") && hit("SALES coupon") && hit("from sales"));
+        assert!(!hit("coupon invoice"));
     }
 
     #[test]

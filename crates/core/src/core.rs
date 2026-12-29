@@ -673,6 +673,7 @@ impl Core {
     pub fn history(&self, conn_id: &str, search: &str, limit: usize) -> Result<Vec<QueryHistory>> {
         self.store.history(conn_id, search, limit)
     }
+    /// Forgets the executed queries of a connection ("" = all), also those its consoles keep.
     pub fn clear_history(&self, conn_id: &str) -> Result<()> {
         self.store.clear_history(conn_id)
     }

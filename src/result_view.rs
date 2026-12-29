@@ -172,6 +172,7 @@ impl ResultView {
             "Run this statement again?",
             "This statement changes data (or is not a plain read). Running it again applies it again.".into(),
             self.sql.clone(),
+            None,
             true,
             window,
             cx,

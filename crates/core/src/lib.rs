@@ -9,6 +9,7 @@ pub mod error;
 pub mod model;
 pub mod fuzzy;
 pub mod sqltext;
+pub mod sqlparam;
 pub mod copy;
 
 mod core;

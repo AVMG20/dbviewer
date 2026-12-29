@@ -16,6 +16,8 @@ pub enum WsEvent {
     Changed,
     /// A connection status changed.
     StatusChanged(String),
+    /// The executed queries of a connection were cleared.
+    HistoryCleared(String),
 }
 
 pub struct Workspace {

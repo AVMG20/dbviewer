@@ -239,6 +239,7 @@ impl StructureView {
                         "Apply structure changes",
                         format!("{} will change the table structure. This cannot be undone.", data_ui::plural(n as i64, "statement", "statements")),
                         sql,
+                        None,
                         true,
                         window,
                         cx,

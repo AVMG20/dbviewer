@@ -341,6 +341,7 @@ impl DbApp {
                 cx.notify();
             }
             WsEvent::StatusChanged(_) => cx.notify(),
+            WsEvent::HistoryCleared(_) => {}
         }
     }
 

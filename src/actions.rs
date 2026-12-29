@@ -84,7 +84,7 @@ pub const SHORTCUTS: &[(&str, &str, &str)] = &[
     ("Console", "↑ (empty editor)", "Previous executed query"),
     ("Console", "⌘Y", "Show or hide the executed queries"),
     ("Console", "⌥⇧F", "Format the selection, or everything"),
-    ("Console", "⌘S", "Save the statement as a saved query"),
+    ("Console", "⌘S", "Save the statement, or update the saved query it was"),
     ("Console", "⌘L", "Go to the editor"),
 ];
 

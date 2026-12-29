@@ -1,5 +1,7 @@
 //! Naming queries: save, rename and delete saved queries, and the name prompt with its
 //! "Name with AI" button (also used for console tabs). OWNER: shell agent.
+use std::rc::Rc;
+
 use dbviewer_core::{AiRequest, AiTask, SavedQuery, Settings};
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
@@ -14,7 +16,7 @@ use crate::theme::{u, ui};
 use crate::{shell_workspace, state};
 
 /// SQL without what does not matter when comparing: outer whitespace and the last `;`.
-fn bare_sql(sql: &str) -> &str {
+pub fn bare_sql(sql: &str) -> &str {
     sql.trim().trim_end_matches(';').trim_end()
 }
 
@@ -22,11 +24,60 @@ fn find(id: &str, cx: &App) -> Option<SavedQuery> {
     shell_workspace::ws(cx).read(cx).saved.iter().find(|s| s.id == id).cloned()
 }
 
+/// Called with the id of a query that was saved.
+pub type OnSaved = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
 /// Asks for a name and saves `q` as a new query.
-pub fn save_new(q: SavedQuery, window: &mut Window, cx: &mut App) {
+pub fn save_new(q: SavedQuery, on_saved: Option<OnSaved>, window: &mut Window, cx: &mut App) {
     let (default, sql) = (q.name.clone(), q.sql.clone());
     prompt_name("Save query", default, "Save", sql, window, cx, move |name, window, cx| {
-        store(SavedQuery { name: name.clone(), ..q.clone() }, Some(format!("Saved “{name}”")), window, cx)
+        let (q, on_saved) = (SavedQuery { name: name.clone(), ..q.clone() }, on_saved.clone());
+        let task = state::call(cx, move |core| core.save_query(q));
+        finish(task, Some(format!("Saved “{name}”")), window, cx, move |q, window, cx| {
+            if let Some(f) = on_saved {
+                f(q.id, window, cx);
+            }
+        });
+    });
+}
+
+/// `q` is `old`, edited in a console: asks whether to replace it or to save another one.
+pub fn update_or_save(old: SavedQuery, q: SavedQuery, on_saved: OnSaved, window: &mut Window, cx: &mut App) {
+    window.open_dialog(cx, move |d, _, cx| {
+        let (update_id, sql) = (old.id.clone(), q.sql.clone());
+        let (q, on_saved) = (q.clone(), on_saved.clone());
+        let replace = Rc::new(move |window: &mut Window, cx: &mut App| {
+            // the current copy: it may have been renamed in the meantime
+            if let Some(old) = find(&update_id, cx) {
+                let done = format!("Updated “{}”", old.name);
+                store(SavedQuery { sql: sql.clone(), ..old }, Some(done), window, cx);
+            }
+        });
+        let enter = replace.clone();
+        let d = d.on_ok(move |_, window, cx| {
+            enter(window, cx);
+            true
+        });
+        d.title("Save query").w(px(440.)).child(
+            v_flex()
+                .gap(u(16.))
+                .child(div().text_size(u(14.)).text_color(ui(cx).muted).child(format!("This started as “{}”. Replace that query with this version?", old.name)))
+                .child(
+                    // the first button gets the focus: Replace, which is what ↵ does
+                    h_flex()
+                        .flex_row_reverse()
+                        .gap_2()
+                        .child(Button::new("saved-update").primary().label("Replace").on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            replace(window, cx);
+                        }))
+                        .child(Button::new("saved-new").label("Save as new…").on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            save_new(q.clone(), Some(on_saved.clone()), window, cx);
+                        }))
+                        .child(Button::new("saved-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx))),
+                ),
+        )
     });
 }
 
@@ -95,7 +146,7 @@ pub fn name_with_ai(sql: String, window: &mut Window, cx: &mut App, then: impl F
 
 fn store(q: SavedQuery, done: Option<String>, window: &mut Window, cx: &mut App) {
     let task = state::call(cx, move |core| core.save_query(q));
-    finish(task, done, window, cx);
+    finish(task, done, window, cx, |_, _, _| {});
 }
 
 pub fn delete(id: &str, window: &mut Window, cx: &mut App) {
@@ -103,21 +154,22 @@ pub fn delete(id: &str, window: &mut Window, cx: &mut App) {
     confirm(window, cx, "Delete saved query", format!("Delete “{}”?", q.name), "Delete", true, move |window, cx| {
         let id = q.id.clone();
         let task = state::call(cx, move |core| core.delete_saved_query(&id));
-        finish(task, None, window, cx);
+        finish(task, None, window, cx, |_, _, _| {});
     });
 }
 
 /// Reloads the saved queries (⌘K, history list) after a change, or shows its error.
-fn finish<T: 'static>(task: Task<dbviewer_core::Result<T>>, done: Option<String>, window: &mut Window, cx: &mut App) {
+fn finish<T: 'static>(task: Task<dbviewer_core::Result<T>>, done: Option<String>, window: &mut Window, cx: &mut App, then: impl FnOnce(T, &mut Window, &mut App) + 'static) {
     window
         .spawn(cx, async move |cx| {
             let res = task.await;
             cx.update(|window, cx| match res {
-                Ok(_) => {
+                Ok(v) => {
                     shell_workspace::ws(cx).update(cx, |ws, cx| ws.reload(cx));
                     if let Some(done) = done {
                         notify_ok(window, cx, done);
                     }
+                    then(v, window, cx);
                 }
                 Err(e) => notify_error(window, cx, e.message),
             })
@@ -149,7 +201,7 @@ pub fn prompt_name(
         });
         NameField { input: input.clone(), sql, error: None, task: None, _sub: sub }
     });
-    prompt_with(window, cx, title.into(), None, ok_text.into(), input, field.into(), std::rc::Rc::new(move |name, window, cx| {
+    prompt_with(window, cx, title.into(), None, ok_text.into(), input, field.into(), Rc::new(move |name, window, cx| {
         let name = name.trim();
         if !name.is_empty() {
             on_ok(name.to_string(), window, cx);

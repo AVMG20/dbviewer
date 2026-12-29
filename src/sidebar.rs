@@ -284,7 +284,7 @@ impl Sidebar {
                 self.selected = None;
                 self.restore_expanded(window, cx);
             }
-            WsEvent::Changed => {}
+            WsEvent::Changed | WsEvent::HistoryCleared(_) => {}
             WsEvent::StatusChanged(id) => {
                 let (connected, connecting) = {
                     let ws = shell_workspace::ws(cx);

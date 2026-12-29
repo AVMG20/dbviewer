@@ -5,7 +5,7 @@ use dbviewer_core::copy::CopyFormat;
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants as _};
-use gpui_component::input::{Editor, EditorState, Escape, IndentInline, MoveDown, MoveUp};
+use gpui_component::input::{Editor, EditorState, Escape, IndentInline, Input, MoveDown, MoveUp};
 use gpui_component::menu::{ContextMenuExt as _, DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_component::spinner::Spinner;
 use gpui_component::text::TextView;
@@ -325,16 +325,21 @@ impl ConsoleView {
             let saved = saved.iter().find(|(q, _)| same_query(q, &self.conn_id, &h.sql)).map(|(q, _)| (q.id.clone(), q.name.clone()));
             HistoryRow { saved, sql: h.sql.clone(), meta, failed }
         };
+        let search = self.search.read(cx).value();
+        let found = |name: &str, sql: &str| matches_search(&search, name, sql);
         // newest first
         let items: Vec<HistoryRow> = match self.scope {
             _ if self.show_saved => saved
                 .iter()
+                .filter(|(q, _)| found(&q.name, &q.sql))
                 .map(|(q, conn)| HistoryRow { saved: Some((q.id.clone(), q.name.clone())), sql: q.sql.clone(), meta: conn.clone(), failed: false })
                 .collect(),
-            HistoryScope::Console => self.history.iter().rev().map(executed).collect(),
+            HistoryScope::Console => self.history.iter().rev().map(executed).filter(|r| found(r.saved.as_ref().map_or("", |s| &s.1), &r.sql)).collect(),
             HistoryScope::Connection => self.conn_history.iter().map(executed).collect(),
         };
-        let empty_text = if self.show_saved {
+        let empty_text = if !search.trim().is_empty() {
+            "No queries match."
+        } else if self.show_saved {
             "Queries you save (⌘S) are kept here. Click one to put it in the editor."
         } else {
             "Queries you run are kept here. Click one to put it back."
@@ -397,12 +402,17 @@ impl ConsoleView {
                         .px(u(6.))
                         .gap_0p5()
                         .items_center()
-                        .border_b_1()
-                        .border_color(theme.border)
                         .child(scope("hist-console", "This console", "Queries executed in this console", HistoryScope::Console))
-                        .child(scope("hist-conn", "All", "Queries executed on this connection", HistoryScope::Connection)),
+                        .child(scope("hist-conn", "All", "Queries executed on this connection", HistoryScope::Connection))
+                        .child(div().flex_1())
+                        .when(!empty, |el| el.child(data_ui::icon_button("hist-clear", DIcon::Trash, "Clear history…").xsmall().on_click(cx.listener(|this, _, window, cx| this.clear_history(window, cx))))),
                 )
             })
+            .child(
+                h_flex().h(u(34.)).flex_none().px(u(6.)).items_center().border_b_1().border_color(theme.border).child(
+                    Input::new(&self.search).small().appearance(false).cleanable(true).prefix(Icon::new(DIcon::Search).size(u(13.)).text_color(theme.muted_foreground)),
+                ),
+            )
             .child(
                 v_flex()
                     .id("hist-list")
@@ -588,7 +598,7 @@ fn history_menu(menu: PopupMenu, view: WeakEntity<ConsoleView>, saved_id: Option
             Some(id) => saved_queries::rename(id, window, cx),
             None => {
                 if let Some(q) = new_query(cx) {
-                    saved_queries::save_new(q, window, cx);
+                    saved_queries::save_new(q, None, window, cx);
                 }
             }
         }

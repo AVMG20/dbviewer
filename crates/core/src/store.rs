@@ -617,6 +617,12 @@ impl Store {
         } else {
             db.execute("DELETE FROM query_history WHERE conn_id = ?", [conn_id])?;
         }
+        // the consoles keep their own list (ConsoleDoc, `rs:console:<conn>:<tab>`)
+        let prefix = if conn_id.is_empty() { "rs:console:".to_string() } else { format!("rs:console:{conn_id}:") };
+        db.execute(
+            "UPDATE ui_state SET value = json_set(value, '$.history', json('[]')) WHERE substr(key, 1, length(?1)) = ?1 AND json_valid(value)",
+            [prefix],
+        )?;
         Ok(())
     }
 
@@ -846,6 +852,15 @@ mod tests {
         assert_eq!(s.history(&c.id, "sel", 10).unwrap().len(), 1);
         s.set_ui_state("k", "v").unwrap();
         assert_eq!(s.ui_state("k").unwrap().as_deref(), Some("v"));
+
+        let (mine, other) = (format!("rs:console:{}:tab", c.id), "rs:console:other:tab");
+        for key in [mine.as_str(), other] {
+            s.set_ui_state(key, r#"{"title":"T","history":[{"sql":"select 1"}]}"#).unwrap();
+        }
+        s.clear_history(&c.id).unwrap();
+        assert!(s.history(&c.id, "", 10).unwrap().is_empty());
+        assert_eq!(s.ui_state(&mine).unwrap().as_deref(), Some(r#"{"title":"T","history":[]}"#));
+        assert!(s.ui_state(other).unwrap().unwrap().contains("select 1"));
         let _ = std::fs::remove_dir_all(dir);
     }
 

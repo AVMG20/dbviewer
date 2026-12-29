@@ -4,15 +4,16 @@
 //! Text helpers and the saved document in `console_model.rs`, rendering in `console_ui.rs`.
 //! OWNER: data agent.
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use std::time::Duration;
 
 use dbviewer_core::copy::CopyFormat;
-use dbviewer_core::{AiAnswer, AiEvent, AiProvider, AiRequest, AiTask, AiTurn, ConnColor, Driver, ErrorCode, QueryHistory, QueryRequest, QueryResult, SavedQuery, sqltext};
+use dbviewer_core::{AiAnswer, AiEvent, AiProvider, AiRequest, AiTask, AiTurn, ConnColor, Driver, ErrorCode, QueryHistory, QueryRequest, QueryResult, SavedQuery, sqlparam, sqltext};
 use gpui::*;
 use gpui_component::WindowExt as _;
-use gpui_component::input::{EditorState, Escape, InputEvent, RopeExt as _, Spacer, SpacerProvider};
+use gpui_component::input::{EditorState, Escape, InputEvent, InputState, RopeExt as _, Spacer, SpacerProvider};
 
 use crate::console_model::*;
 use crate::data_ai;
@@ -22,12 +23,15 @@ use crate::data_ui;
 use crate::grid::{DataGrid, GridEvent};
 use crate::layout::{self, Pane};
 use crate::saved_queries;
+use crate::shell_workspace::WsEvent;
 use crate::state;
 use crate::views::ViewEvent;
 
 actions!(console_view, [RunStatement, RunAll, StopRunning, AskAi, FormatSql, SaveQuery, ToggleHistory, FocusEditor]);
 
 pub(crate) const CONTEXT: &str = "ConsoleView";
+/// Rows the history list shows at most; the search finds the others.
+const LIST_MAX: usize = 200;
 
 struct KeysBound;
 impl Global for KeysBound {}
@@ -166,6 +170,13 @@ pub struct ConsoleView {
     /// The pane right of the editor lists the saved queries instead of the history.
     pub(crate) show_saved: bool,
     pub(crate) history_scroll: ScrollHandle,
+    /// Filters the history and the saved queries.
+    pub(crate) search: Entity<InputState>,
+    /// Ids of the saved queries put into this console, the last one at the end: ⌘S on an edited
+    /// one offers to update it.
+    linked: Vec<String>,
+    /// Values last filled in for `:name` parameters.
+    params: HashMap<String, String>,
     /// Index in `history` of the query ↑ / ↓ put into the editor.
     recall: Option<usize>,
     pub(crate) running: Option<RunningQuery>,
@@ -211,14 +222,28 @@ impl ConsoleView {
             st.lsp_mut().completion_provider = Some(Rc::new(data_sql::SqlCompletion { ctx: sql_ctx.clone() }));
             st
         });
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search…"));
+        let ws = crate::shell_workspace::ws(cx);
         let subs = vec![
+            cx.subscribe(&search, |this, _, ev: &InputEvent, cx| {
+                if let InputEvent::Change = ev {
+                    this.history_scroll.set_offset(point(px(0.), px(0.)));
+                    this.load_conn_history(cx);
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&ws, |this, _, ev: &WsEvent, cx| {
+                if matches!(ev, WsEvent::HistoryCleared(id) if *id == this.conn_id) {
+                    this.forget_history(cx);
+                }
+            }),
             cx.subscribe_in(&editor, window, |this, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
                     this.edited(cx);
                 }
             }),
             // the history list shows the saved queries and their names
-            cx.observe(&crate::shell_workspace::ws(cx), |_, _, cx| cx.notify()),
+            cx.observe(&ws, |_, _, cx| cx.notify()),
             // typing is saved with a delay: don't lose the tail when the tab or the app closes
             cx.on_release(|this, cx| this.flush(cx)),
             cx.on_app_quit(|this, cx| {
@@ -247,6 +272,9 @@ impl ConsoleView {
             scope: HistoryScope::Console,
             show_saved: false,
             history_scroll: ScrollHandle::new(),
+            search,
+            linked: Vec::new(),
+            params: HashMap::new(),
             recall: None,
             running: None,
             output: None,
@@ -257,6 +285,7 @@ impl ConsoleView {
             _subs: subs,
         };
         if let Some(sql) = sql.filter(|s| !s.trim().is_empty()) {
+            this.link_saved(&sql, cx);
             this.editor.update(cx, |s, cx| s.set_value(sql, window, cx));
             this.save(cx);
         }
@@ -428,6 +457,7 @@ impl ConsoleView {
             data_sql::load_index(&self.sql_ctx, self.conn_id.clone(), self.schema.clone(), cx);
         }
         self.history = doc.history;
+        self.linked = doc.linked;
         // text typed while loading stays
         if self.text(cx).is_empty() {
             self.editor.update(cx, |s, cx| s.set_value(doc.sql, window, cx));
@@ -449,6 +479,7 @@ impl ConsoleView {
             schema: self.schema.clone(),
             sql: self.text(cx),
             history: self.history.clone(),
+            linked: self.linked.clone(),
         };
         data_ui::save_ui_json(cx, console_key(&self.conn_id, &self.tab_id), &doc);
     }
@@ -596,8 +627,43 @@ impl ConsoleView {
             window.push_notification("Nothing to save yet", cx);
             return;
         };
+        let ws = crate::shell_workspace::ws(cx);
+        let ws = ws.read(cx);
+        if let Some(q) = ws.saved.iter().find(|q| saved_queries::same_query(q, &self.conn_id, &sql)) {
+            let text = format!("Already saved as “{}”", q.name);
+            window.push_notification(text, cx);
+            return;
+        }
+        // the saved query this was: put in here, and no longer there as it was saved
+        let doc = self.text(cx);
+        let edited = self.linked.iter().rev().filter_map(|id| ws.saved.iter().find(|q| q.id == *id)).find(|q| find_statement(self.driver, &doc, &q.sql).is_none()).cloned();
+        let weak = cx.entity().downgrade();
+        let on_saved: saved_queries::OnSaved = Rc::new(move |id, _, cx| {
+            weak.update(cx, |this, cx| this.link(id, cx)).ok();
+        });
         let name = if self.titled { self.title.to_string() } else { String::new() };
-        saved_queries::save_new(self.new_saved(name, sql), window, cx);
+        let q = self.new_saved(name, sql);
+        match edited {
+            Some(old) => saved_queries::update_or_save(old, q, on_saved, window, cx),
+            None => saved_queries::save_new(q, Some(on_saved), window, cx),
+        }
+    }
+
+    fn link(&mut self, id: String, cx: &App) {
+        self.linked.retain(|l| *l != id);
+        self.linked.push(id);
+        self.save(cx);
+    }
+
+    /// Remembers that `sql`, about to be put into the editor, is a saved query (when it is one).
+    fn link_saved(&mut self, sql: &str, cx: &App) {
+        let ws = crate::shell_workspace::ws(cx);
+        let saved = &ws.read(cx).saved;
+        let same = |q: &&SavedQuery| saved_queries::bare_sql(&q.sql) == saved_queries::bare_sql(sql);
+        if let Some(q) = saved.iter().filter(|q| q.conn_id == self.conn_id).find(same).or_else(|| saved.iter().find(same)) {
+            self.linked.retain(|l| *l != q.id);
+            self.linked.push(q.id.clone());
+        }
     }
 
     /// A saved query of this connection, not stored yet.
@@ -632,17 +698,67 @@ impl ConsoleView {
             return;
         }
         let conn = self.conn_id.clone();
-        let task = state::call(cx, move |core| core.history(&conn, "", 200));
+        let search = self.search.read(cx).value();
+        let term = search.to_string();
+        // the names shown in the list are searched too
+        let names: HashMap<String, String> = self.saved_queries(cx).into_iter().filter(|(q, _)| q.conn_id == conn).map(|(q, _)| (saved_queries::bare_sql(&q.sql).to_string(), q.name)).collect();
+        let task = state::call(cx, move |core| {
+            let mut seen = HashSet::new();
+            let matches = |sql: &str| matches_search(&term, names.get(saved_queries::bare_sql(sql)).map_or("", |n| n), sql);
+            Ok(core.history(&conn, "", 5000)?.into_iter().filter(|h| seen.insert(h.sql.clone()) && matches(&h.sql)).take(LIST_MAX).map(history_item).collect())
+        });
         cx.spawn(async move |this, cx| {
             let Ok(items) = task.await else { return };
             this.update(cx, |this, cx| {
-                let mut seen = std::collections::HashSet::new();
-                this.conn_history = items.into_iter().filter(|h| seen.insert(h.sql.clone())).map(history_item).collect();
-                cx.notify();
+                // typed on: the answer to the newer search follows
+                if this.search.read(cx).value() == search {
+                    this.conn_history = items;
+                    cx.notify();
+                }
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Clears what the list shows: the history of this console, or of the whole connection.
+    pub(crate) fn clear_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let weak = cx.entity().downgrade();
+        if self.scope == HistoryScope::Console {
+            let text = "They stay in “All”, the history of the connection.";
+            crate::shell_dialogs::confirm(window, cx, "Clear the history of this console?", text, "Clear", true, move |_, cx| {
+                weak.update(cx, |this, cx| this.forget_history(cx)).ok();
+            });
+            return;
+        }
+        let conn = self.conn_id.clone();
+        let text = format!("Removes every executed query of “{}”, in all its consoles. Saved queries stay.", self.conn_name);
+        crate::shell_dialogs::confirm(window, cx, "Clear the history of this connection?", text, "Clear", true, move |window, cx| {
+            let id = conn.clone();
+            let task = state::call(cx, move |core| core.clear_history(&id));
+            let conn = conn.clone();
+            window
+                .spawn(cx, async move |cx| {
+                    let res = task.await;
+                    cx.update(|window, cx| match res {
+                        // the open consoles still have theirs in memory
+                        Ok(()) => crate::shell_workspace::ws(cx).update(cx, |_, cx| cx.emit(WsEvent::HistoryCleared(conn))),
+                        Err(e) => crate::shell_dialogs::notify_error(window, cx, format!("Could not clear the history: {}", e.message)),
+                    })
+                    .ok();
+                })
+                .detach();
+        });
+    }
+
+    fn forget_history(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        self.conn_history.clear();
+        self.recall = None;
+        self.params.clear();
+        self.save(cx);
+        self.load_conn_history(cx);
+        cx.notify();
     }
 
     /// The saved queries of the project: those of this connection first, each with the name of
@@ -658,6 +774,7 @@ impl ConsoleView {
     /// Puts an executed or saved query back: goes to it when it is still in the editor, else adds it
     /// at the end.
     pub(crate) fn put_back(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_saved(sql, cx);
         let doc = self.text(cx);
         match find_statement(self.driver, &doc, sql) {
             Some(r) => self.editor.update(cx, |s, cx| s.set_selected_range(r.end..r.end, cx)),
@@ -715,7 +832,7 @@ impl ConsoleView {
         }
     }
 
-    /// Runs SQL, asking first when it is risky. `explain` shows its plan instead.
+    /// Runs SQL, asking first for its `:name` values and when it is risky. `explain` shows its plan instead.
     pub(crate) fn run_sql(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         // the completion list would stay open over the results
         self.editor.update(cx, |s, cx| {
@@ -726,10 +843,28 @@ impl ConsoleView {
         if !self.ready || self.running.is_some() || sqltext::split_statements(self.driver, &sql).is_empty() {
             return;
         }
+        let names = sqlparam::param_names(self.driver, &sql);
+        if names.is_empty() {
+            return self.run_filled(sql, explain, window, cx);
+        }
+        let weak = cx.entity().downgrade();
+        data_dialogs::ask_params(names, &self.params, window, cx, move |values, window, cx| {
+            weak.update(cx, |this, cx| {
+                let filled = sqlparam::fill_params(this.driver, &sql, |name| values.get(name).cloned().unwrap_or_default());
+                this.params.extend(values);
+                this.run_filled(filled, explain, window, cx);
+            })
+            .ok();
+        });
+    }
+
+    /// Runs SQL whose parameters are filled in.
+    fn run_filled(&mut self, sql: String, explain: bool, window: &mut Window, cx: &mut Context<Self>) {
         match self.risk_message(&sql).filter(|_| !explain) {
             Some(msg) => {
                 let weak = cx.entity().downgrade();
-                data_dialogs::confirm_sql("Run this statement?", msg, sql.clone(), true, window, cx, move |window, cx| {
+                let count = sqlparam::count_matching(self.driver, &sql).map(|sql| QueryRequest { conn_id: self.conn_id.clone(), schema: self.schema.clone(), sql, ..Default::default() });
+                data_dialogs::confirm_sql("Run this statement?", msg, sql.clone(), count, true, window, cx, move |window, cx| {
                     weak.update(cx, |this, cx| this.start(sql.clone(), false, window, cx)).ok();
                 });
             }

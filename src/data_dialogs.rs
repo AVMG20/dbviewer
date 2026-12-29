@@ -1,9 +1,11 @@
 //! Dialogs of the data views: save-changes preview, export, find in database, and a generic
 //! SQL preview/confirm. OWNER: data agent.
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use dbviewer_core::{
-    ApplyResult, ChangeSet, Driver, ExportFormat, ExportRequest, FindProgress, FindRequest, FindResult, PageRequest, TableRef,
+    ApplyResult, ChangeSet, Driver, ExportFormat, ExportRequest, FindProgress, FindRequest, FindResult, PageRequest, QueryRequest, TableRef, Value,
     sqltext,
 };
 use gpui::prelude::FluentBuilder as _;
@@ -142,11 +144,69 @@ pub fn open_save_dialog(
 
 // ---- generic SQL confirm -------------------------------------------------------------------
 
+/// How many rows a statement would change, counted while its confirmation is open.
+struct RowCount {
+    query_id: String,
+    /// `None` = still counting.
+    rows: Option<i64>,
+    /// It can't be told (error, no access).
+    failed: bool,
+    _task: Task<()>,
+}
+
+impl RowCount {
+    fn new(mut req: QueryRequest, cx: &mut App) -> Entity<Self> {
+        let query_id = uuid::Uuid::new_v4().to_string();
+        req.query_id = query_id.clone();
+        // as a page: must be read-only, stays out of the history
+        (req.page, req.max_rows) = (Some(0), 1);
+        let task = state::call(cx, move |core| core.run_query(&req));
+        cx.new(|cx| {
+            // the dialog closed (canceled, or running now): don't keep the server counting
+            cx.on_release(|this: &mut Self, cx| {
+                if this.rows.is_none() && !this.failed {
+                    let id = this.query_id.clone();
+                    state::run(cx, move |core| core.cancel_query(&id)).detach();
+                }
+            })
+            .detach();
+            let task = cx.spawn(async move |this, cx| {
+                let res = task.await;
+                this.update(cx, |this: &mut Self, cx| {
+                    this.rows = match res.ok().and_then(|r| r.into_iter().next()).and_then(|r| r.rows.into_iter().next()).and_then(|r| r.into_iter().next()) {
+                        Some(Value::Int { v }) => Some(v),
+                        _ => None,
+                    };
+                    this.failed = this.rows.is_none();
+                    cx.notify();
+                })
+                .ok();
+            });
+            RowCount { query_id, rows: None, failed: false, _task: task }
+        })
+    }
+}
+
+impl Render for RowCount {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let text = match self.rows {
+            Some(n) => format!("Matches {} now.", data_ui::plural(n, "row", "rows")),
+            None if self.failed => "The number of rows could not be counted.".into(),
+            None => "Counting the rows…".into(),
+        };
+        let theme = cx.theme();
+        div().text_size(u(13.5)).when(self.rows.is_some(), |el| el.font_weight(FontWeight::MEDIUM)).when(self.rows.is_none(), |el| el.text_color(theme.muted_foreground)).child(text)
+    }
+}
+
 /// Asks to confirm running `sql` (writes on red connections, UPDATE/DELETE without WHERE).
-pub fn confirm_sql(title: &str, message: String, sql: String, danger: bool, window: &mut Window, cx: &mut App, on_ok: impl Fn(&mut Window, &mut App) + 'static) {
+/// `count` is a query for the number of rows it changes.
+#[allow(clippy::too_many_arguments)]
+pub fn confirm_sql(title: &str, message: String, sql: String, count: Option<QueryRequest>, danger: bool, window: &mut Window, cx: &mut App, on_ok: impl Fn(&mut Window, &mut App) + 'static) {
     let editor = sql_view(sql, window, cx);
     let on_ok = Rc::new(on_ok);
     let title = SharedString::from(title.to_string());
+    let count = count.map(|req| RowCount::new(req, cx));
     window.open_dialog(cx, move |d, _, cx| {
         let on_ok = on_ok.clone();
         d.title(title.clone()).w(px(620.)).child(
@@ -154,6 +214,7 @@ pub fn confirm_sql(title: &str, message: String, sql: String, danger: bool, wind
                 .gap_2()
                 .child(data_ui::notice_box(message.clone(), cx))
                 .child(frame(cx).h(u(180.)).child(Editor::new(&editor).readonly(true).bordered(false).appearance(false).h(relative(1.))))
+                .children(count.clone())
                 .child(
                     h_flex()
                         .gap_2()
@@ -167,6 +228,62 @@ pub fn confirm_sql(title: &str, message: String, sql: String, danger: bool, wind
                                 on_ok(window, cx);
                             })
                         }),
+                ),
+        )
+    });
+}
+
+// ---- parameters ----------------------------------------------------------------------------
+
+/// Asks the values of the `:name` parameters of a query. `values` holds what was used before.
+pub fn ask_params(names: Vec<String>, values: &HashMap<String, String>, window: &mut Window, cx: &mut App, on_ok: impl Fn(HashMap<String, String>, &mut Window, &mut App) + 'static) {
+    let fields: Vec<(String, Entity<InputState>)> = names
+        .into_iter()
+        .map(|name| {
+            let value = values.get(&name).cloned().unwrap_or_default();
+            let input = cx.new(|cx| InputState::new(window, cx).default_value(value));
+            (name, input)
+        })
+        .collect();
+    let submit = {
+        let (inputs, on_ok) = (fields.clone(), Rc::new(on_ok));
+        Rc::new(move |window: &mut Window, cx: &mut App| {
+            let values = inputs.iter().map(|(n, i)| (n.clone(), i.read(cx).value().to_string())).collect();
+            let on_ok = on_ok.clone();
+            // after this dialog closed: running can ask to confirm in a next one
+            window.defer(cx, move |window, cx| on_ok(values, window, cx));
+        })
+    };
+    let first = Cell::new(true);
+    window.open_dialog(cx, move |d, window, cx| {
+        if first.replace(false) {
+            fields[0].1.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.select_all(window, cx);
+            });
+        }
+        let (submit, enter) = (submit.clone(), submit.clone());
+        // ↵ in a field confirms the dialog
+        let d = d.on_ok(move |_, window, cx| {
+            enter(window, cx);
+            true
+        });
+        d.title("Fill in the values").w(px(440.)).child(
+            v_flex()
+                .gap_3()
+                .child(v_flex().id("params").max_h(u(320.)).overflow_y_scroll().gap_2().children(fields.iter().map(|(name, input)| {
+                    v_flex().gap_1().child(div().text_size(u(13.)).font_family(cx.theme().mono_font_family.clone()).child(format!(":{name}"))).child(Input::new(input))
+                })))
+                .child(data_ui::muted("Values are quoted for you. For IN (:name), separate them with commas.", cx).text_size(u(12.5)))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(Button::new("params-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                        .child(Button::new("params-run").label("Run").primary().on_click(move |_, window, cx| {
+                            window.close_dialog(cx);
+                            submit(window, cx);
+                        })),
                 ),
         )
     });

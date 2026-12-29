@@ -75,7 +75,15 @@ on top, results below, draggable divider.
 - **History**: every executed query is kept per console, listed right of the editor (⌘Y hides it;
   "All" = the whole connection). The Saved button shows the saved queries of the project there. A click puts a
   query back: it goes to the statement when it is still in the editor, else adds it at the end.
-  ↑ / ↓ in an empty editor step through it. Right-click names a query (an executed one by saving it).
+  ↑ / ↓ in an empty editor step through it. Right-click names a query (an executed one by saving
+  it). The search above the list matches every word in names and SQL. The trash button clears this
+  console's list, or under "All" that of the connection with all its consoles.
+- **Saved queries**: ⌘S on a saved query that was put in and edited offers to replace it
+  (`ConsoleView::linked`), else it saves a new one.
+- **Parameters** (`sqlparam.rs`): `:name` in a query asks for its value when it runs. It is filled in
+  as a literal before anything else looks at the SQL, so the history has the query as it ran.
+- **Confirmations**: writes on red connections and UPDATE / DELETE without WHERE. For a single-table
+  statement the dialog counts the matching rows, outside the console's session.
 - **AI** (⌘\): a small prompt box between the lines at the cursor. It changes the statement at the
   cursor or writes a new one, straight into the editor; the user runs it. `@table` pins
   tables. "Fix with AI" on an error uses the same box.
