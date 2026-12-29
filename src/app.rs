@@ -1070,7 +1070,7 @@ impl DbApp {
 
     // -------------------------------------------------------------- render
 
-    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_title_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = ui(cx);
         let ws = shell_workspace::ws(cx);
         let ws_r = ws.read(cx);
@@ -1129,6 +1129,8 @@ impl DbApp {
                 h_flex()
                     .gap(u(4.))
                     .min_w_0()
+                    // the bar itself never shrinks: leave room for the window buttons and the right side
+                    .max_w(window.viewport_size().width - px(90.) - u(230.).to_pixels(window.rem_size()))
                     .child(
                         icon_button("toggle-sidebar", Icon::new(if layout::visible(Pane::Sidebar, cx) { IconName::PanelLeftClose } else { IconName::PanelLeftOpen }))
                             .tooltip("Toggle sidebar (⌘B)")
@@ -1145,7 +1147,6 @@ impl DbApp {
                             .child(
                                 div()
                                     .truncate()
-                                    .max_w(u(240.))
                                     .text_size(u(14.))
                                     .text_color(if i + 1 == n { c.text } else { c.muted })
                                     .child(s),
@@ -1154,6 +1155,7 @@ impl DbApp {
             )
             .child(
                 h_flex()
+                    .flex_none()
                     .gap(u(4.))
                     .pr(u(10.))
                     .child(
@@ -1243,7 +1245,7 @@ impl DbApp {
                 el.child(div().absolute().top_0().left_0().right_0().h(px(2.)).bg(if active { color } else { color.opacity(0.5) }))
             })
             .child(Icon::new(Lucide(icon)).size(u(14.)).text_color(if active { c.accent } else { c.muted }))
-            .child(div().max_w(u(220.)).truncate().when(preview, |d| d.italic()).child(title.clone()))
+            .child(div().max_w(u(360.)).truncate().when(preview, |d| d.italic()).child(title.clone()))
             .child(close)
             .on_mouse_down(
                 MouseButton::Left,
@@ -1452,7 +1454,7 @@ impl Render for DbApp {
             // Table views handle these themselves (their own history first); this covers the rest.
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Back), cx.listener(|this, _, window, cx| this.nav_tab(false, window, cx)))
             .on_mouse_down(MouseButton::Navigate(NavigationDirection::Forward), cx.listener(|this, _, window, cx| this.nav_tab(true, window, cx)))
-            .child(self.render_title_bar(cx))
+            .child(self.render_title_bar(window, cx))
             .child(
                 h_flex().flex_1().min_h_0().w_full().on_drag_move(layout::drag_listener(Pane::Sidebar)).children(sidebar).child(
                     v_flex()
