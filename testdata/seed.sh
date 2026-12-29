@@ -28,4 +28,4 @@ if [[ "$ONLY" == *postgres* ]]; then
   done
 fi
 
-go run ./testdata/seed -dir testdata -only "$ONLY"
+(cd testdata/seed && go run . -dir .. -only "$ONLY")

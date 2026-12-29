@@ -2,14 +2,14 @@
 
 <h1 align="center">DB Viewer</h1>
 
-<p align="center">A fast, keyboard-first desktop database viewer for PostgreSQL, MySQL and SQLite.<br>Built with Go, Wails v3 and Vue.</p>
+<p align="center">A fast, keyboard-first macOS database viewer for PostgreSQL, MySQL and SQLite.<br>Built with Rust and GPUI.</p>
 
 <p align="center">
   <a href="https://github.com/AVMG20/dbviewer/releases/latest">Download</a> ·
   <a href="https://dbviewer.bitploy.nl">Website</a>
 </p>
 
-![DB Viewer](site/assets/table-dark.webp)
+![DB Viewer](site/assets/table-dark-v2.webp)
 
 ## Features
 
@@ -17,27 +17,21 @@
 - **Read-only connections**, enforced in the UI, the backend and the database session
 - **Staged editing**: inline edits, row inserts and deletes are only written on Save, in one transaction
 - **Sidebar filter**: type to filter tables and columns of the open databases; tables expand to show their columns, Esc clears it
-- **Jump anywhere** with Cmd/Ctrl+K: tables, columns (`orders total`), connections, saved queries and recent tables
+- **Jump anywhere** with ⌘K: tables, columns (`orders total`), connections, saved queries and recent tables
 - **Filtering** with raw SQL `WHERE` / `ORDER BY` (highlighting and completion), quick find, per-column filters
 - **SQL console**: editor on top, results below, with a draggable divider. Large results are paged. Schema-aware autocomplete, formatting, export, saved queries and EXPLAIN. Every executed query is kept per console, one click (or ↑ in an empty editor) puts it back. Asks before UPDATE/DELETE without WHERE and before writes on red (production) connections
-- **AI** through an agent CLI you are already logged in to: Claude Code (`claude`), Codex (`codex`) or Antigravity (`agy`), picked with a model per provider in Settings → AI: Cmd/Ctrl+\ writes or changes SQL inline, fix failed queries, plain-language table filters, explain a query or its EXPLAIN plan, and convert between dialects; console tabs and saved queries are named by their own provider and model (e.g. Claude `haiku`). Optional local [Ollama](https://ollama.com) (off by default) only powers inline ghost-text suggestions while you type
+- **AI** through [Claude Code](https://claude.com/claude-code) (`claude`), when you are logged in to it: ⌘\ writes or changes SQL in the console, a failed query can be fixed, a table filter can be written in plain language, and console tabs and queries can be named. Pick the models in Settings, or turn AI off
 - **Selection totals**: count, sum, average, min and max of the selected cells in the status bar
-- **Foreign keys**: Cmd/Ctrl-click a value to open the referenced row; mouse back/forward to return
+- **Foreign keys**: ⌘-click a value to open the referenced row; mouse back/forward to return
 - **Copy as** TSV, CSV, JSON, SQL INSERT or Markdown; paste TSV/CSV from a spreadsheet
 - **Connections** over TCP, Unix socket or SSH tunnel (agent, `~/.ssh/config`, default keys); paste a connection URL or Laravel `.env` to fill the form
-- **Settings** (Cmd/Ctrl+,): theme, zoom, row height, page size, NULL and date display, window and pane sizes (remembered over restarts); all shortcuts under Cmd/Ctrl+/
+- **Settings** (⌘,): theme, zoom, row height, page size, NULL and date display, window and pane sizes (remembered over restarts); all shortcuts under ⌘/
 
 ## Install
 
-Grab the build for your platform from the [latest release](https://github.com/AVMG20/dbviewer/releases/latest).
+Download `DB-Viewer-macos-universal.zip` (Apple silicon and Intel, macOS 12 or later) from the [latest release](https://github.com/AVMG20/dbviewer/releases/latest). Windows and Linux builds exist only of the previous version, v0.3.0.
 
-| Platform | File |
-|---|---|
-| macOS (Apple Silicon + Intel) | `DB-Viewer-macos-universal.zip` |
-| Windows | `DB-Viewer-windows-x64-setup.exe` or `-portable.zip` |
-| Linux | `DB-Viewer-linux-amd64.deb` or `.tar.gz` (needs GTK 4 + WebKitGTK 6) |
-
-The builds are not code-signed yet. On macOS, after moving the app to Applications:
+The builds are not code-signed yet. After moving the app to Applications:
 
 ```sh
 xattr -dr com.apple.quarantine "/Applications/DB Viewer.app"
@@ -45,21 +39,20 @@ xattr -dr com.apple.quarantine "/Applications/DB Viewer.app"
 
 ## Build from source
 
-Requirements: Go 1.26+, Node 22+, and the [Wails v3 CLI](https://v3.wails.io):
+Requires a current stable [Rust](https://rustup.rs) and the Xcode command line tools.
 
 ```sh
-go install github.com/wailsapp/wails/v3/cmd/wails3@v3.1.0
-wails3 doctor            # checks platform dependencies
-
-wails3 task dev          # desktop window with hot reload
-wails3 task package      # production build in bin/
+cargo run                                # debug build
+cargo test --workspace --lib --bins      # tests that need no database
+./bundle.sh                              # target/DB Viewer.app
+./bundle.sh --install                    # the same, and replaces it in /Applications
 ```
 
-`wails3 task dev:browser` runs the UI in a normal browser at http://localhost:9245 with the Go backend in server mode.
+A debug build uses the same data as the installed app. Set `DBVIEWER_DATA_DIR` to keep them apart; [testdata](testdata/README.md) has dummy databases and app data to try things on. [DESIGN.md](DESIGN.md) describes how the code is laid out.
 
 ## Releases
 
-Pushing a tag like `v0.2.0` runs [the build workflow](.github/workflows/build.yml) on macOS, Windows and Linux and publishes the packages to a GitHub release.
+Pushing a tag like `v0.5.0` runs [the build workflow](.github/workflows/build.yml), which publishes the macOS app to a GitHub release.
 
 ## License
 

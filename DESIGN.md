@@ -1,15 +1,13 @@
 # DB Viewer (Rust + GPUI) — design brief
 
-Port of the Go/Wails/Vue DB Viewer (still in this repo for reference: `internal/`, `frontend/src/`,
-`CONTRACT.md`, `README.md`) to **Rust + GPUI 0.3 + gpui-component 1.0**, with a complete visual
-redesign in the style of Zed and Zed's **Delta** app (no need to copy the old look; the layout of
-sidebar / tabs / content / status bar is fine). Sister project with the same stack and conventions:
-`~/tools/slopman` (read its `src/` for working GPUI patterns).
+**Rust + GPUI 0.3 + gpui-component 1.0**, in the visual style of Zed and Zed's **Delta** app. It
+replaced a Go/Wails/Vue version (up to v0.3.0, in the git history). Sister project with the same
+stack and conventions: `~/tools/slopman` (read its `src/` for working GPUI patterns).
 
 ## Goals
-- Feature parity with the Go app (README.md "Features") for PostgreSQL, MySQL/MariaDB, SQLite.
+- The features in README.md for PostgreSQL, MySQL/MariaDB and SQLite.
 - Keyboard-first, fast, low idle CPU (no polling timers / animation loops), low memory.
-- **Existing installs keep working**: same data dir as the Go app,
+- **Existing installs keep working**: same data dir as the old Go app,
   `~/Library/Application Support/dbviewer/` (`state.sqlite` + `secrets.json`), same schema and
   connection JSON (unknown keys round-trip). Only additive, idempotent migrations. New ui_state
   keys use the `rs:` prefix.
@@ -91,8 +89,8 @@ on top, results below, draggable divider.
 The **table view filter bar** takes plain language too: if the WHERE input text doesn't look like SQL,
 it shows an "Ask AI" affordance and turns the sentence into a WHERE clause (AiTask::Filter).
 
-AI providers live in core (`crates/core/src/ai/`): Claude only, via the headless CLI `claude -p` (stream-json).
-Old settings naming codex/antigravity/ollama still deserialize and map to Claude. Run them with tools disabled / read-only sandbox, in a temp cwd, with a
-timeout; the schema context builder is a port of `internal/ai/prompt.go` + `internal/services/ai_*.go`
-(keyword table picking, FK expansion both ways, EAV metadata lookup, NEED_TABLES fallback). AI
+AI lives in core (`crates/core/src/ai/`): Claude only, via the headless CLI `claude -p` (stream-json),
+with tools disabled, in a temp cwd, with a timeout. Old settings naming codex/antigravity/ollama
+still deserialize and map to Claude. The schema context builder does keyword table picking, FK
+expansion both ways, EAV metadata lookup and a NEED_TABLES fallback. AI
 exploration queries go through Core in a read-only session, never through the CLIs' own tools.

@@ -11,6 +11,7 @@ package main
 import (
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"flag"
 	"fmt"
 	"math/rand/v2"
@@ -20,9 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"dbviewer/internal/model"
-	"dbviewer/internal/store"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -1157,44 +1155,70 @@ func report(label string, db *sql.DB, tableCountSQL string, d dialect, schema st
 	return nil
 }
 
+// appSchema is the part of the app's schema (crates/core/src/store.rs) this program fills; the
+// app adds the rest when it opens the file.
+const appSchema = `
+CREATE TABLE projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, sort_order INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE connections (
+  id TEXT PRIMARY KEY,
+  project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+  config TEXT NOT NULL,
+  sort_order INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);`
+
 // seedAppData creates the dev app-state dir (testdata/appdata) with two projects and
 // five connections to the dummy databases. Existing app data is left alone.
 func seedAppData(dir string) error {
 	appdir := filepath.Join(dir, "appdata")
-	if _, err := os.Stat(filepath.Join(appdir, "state.sqlite")); err == nil {
+	file := filepath.Join(appdir, "state.sqlite")
+	if _, err := os.Stat(file); err == nil {
 		fmt.Printf("%-34s exists, left alone\n", appdir)
 		return nil
 	}
-	st, err := store.Open(appdir)
+	if err := os.MkdirAll(appdir, 0o700); err != nil {
+		return err
+	}
+	abs, err := filepath.Abs(dir)
 	if err != nil {
 		return err
 	}
-	defer st.Close()
-	ps, err := st.Projects()
+	db, err := sql.Open("sqlite", file)
 	if err != nil {
 		return err
 	}
-	shop := ps[0]
-	shop.Name = "Dummy shop"
-	if shop, err = st.SaveProject(shop); err != nil {
+	defer db.Close()
+	if _, err := db.Exec(appSchema); err != nil {
 		return err
 	}
-	other, err := st.SaveProject(model.Project{Name: "Other project"})
-	if err != nil {
-		return err
-	}
-	abs, _ := filepath.Abs(dir)
-	empty, pgpw := "", "dbviewer"
-	for _, c := range []model.ConnectionConfig{
-		{ProjectID: shop.ID, Name: "dummy (local mysql)", Driver: model.DriverMySQL, Socket: mysqlSocket, User: "root", Password: &empty, Database: "dbviewer_dummy", Color: model.ColorGreen},
-		{ProjectID: shop.ID, Name: "dummy_ro (production)", Driver: model.DriverMySQL, Socket: mysqlSocket, User: "root", Database: "dbviewer_dummy_ro", Color: model.ColorRed, ReadOnly: true},
-		{ProjectID: shop.ID, Name: "dummy (postgres)", Driver: model.DriverPostgres, Host: "127.0.0.1", Port: 55432, User: "postgres", Password: &pgpw, Database: "dbviewer_dummy", SSLMode: model.SSLDisable, Color: model.ColorBlue},
-		{ProjectID: shop.ID, Name: "dummy.sqlite", Driver: model.DriverSQLite, FilePath: filepath.Join(abs, "dummy.sqlite")},
-		{ProjectID: other.ID, Name: "cache.sqlite", Driver: model.DriverSQLite, FilePath: filepath.Join(abs, "cache.sqlite"), Color: model.ColorPurple},
-	} {
-		if _, err := st.SaveConnection(c); err != nil {
+	for i, name := range []string{"Dummy shop", "Other project"} {
+		if _, err := db.Exec("INSERT INTO projects VALUES (?, ?, ?)", fmt.Sprintf("project-%d", i+1), name, i); err != nil {
 			return err
 		}
+	}
+	type config map[string]any
+	now := time.Now().UTC().Format(time.RFC3339)
+	for i, c := range []config{
+		{"projectId": "project-1", "name": "dummy (local mysql)", "driver": "mysql", "socket": mysqlSocket, "user": "root", "database": "dbviewer_dummy", "color": "green"},
+		{"projectId": "project-1", "name": "dummy_ro (production)", "driver": "mysql", "socket": mysqlSocket, "user": "root", "database": "dbviewer_dummy_ro", "color": "red", "readOnly": true},
+		{"projectId": "project-1", "name": "dummy (postgres)", "driver": "postgres", "host": "127.0.0.1", "port": 55432, "user": "postgres", "hasPassword": true, "database": "dbviewer_dummy", "sslMode": "disable", "color": "blue"},
+		{"projectId": "project-1", "name": "dummy.sqlite", "driver": "sqlite", "filePath": filepath.Join(abs, "dummy.sqlite")},
+		{"projectId": "project-2", "name": "cache.sqlite", "driver": "sqlite", "filePath": filepath.Join(abs, "cache.sqlite"), "color": "purple"},
+	} {
+		c["id"] = fmt.Sprintf("conn-%d", i+1)
+		c["sortOrder"], c["createdAt"], c["updatedAt"] = i, now, now
+		raw, err := json.Marshal(c)
+		if err != nil {
+			return err
+		}
+		if _, err := db.Exec("INSERT INTO connections VALUES (?, ?, ?, ?, ?, ?)", c["id"], c["projectId"], string(raw), i, now, now); err != nil {
+			return err
+		}
+	}
+	// the postgres connection
+	if err := os.WriteFile(filepath.Join(appdir, "secrets.json"), []byte(`{"conn:conn-3:password": "dbviewer"}`), 0o600); err != nil {
+		return err
 	}
 	fmt.Printf("%-34s 2 projects, 5 connections\n", appdir)
 	return nil

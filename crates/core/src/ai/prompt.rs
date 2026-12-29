@@ -1,4 +1,4 @@
-//! Schema context and prompt builders (port of the Go `internal/ai/prompt.go` + `tasks.go`):
+//! Schema context and prompt builders:
 //! keyword table picking with FK expansion both ways, compact pseudo-DDL, task prompts and reply
 //! extractors.
 use crate::model::*;

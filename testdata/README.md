@@ -69,9 +69,11 @@ Table/column comments on `sales_order`.
 
 ## App state for development
 
-`testdata/appdata/` is the app-state dir used by browser dev mode
-(`scripts/dev-browser.sh` sets `DBVIEWER_DATA_DIR` to it; secrets go to
-`testdata/appdata/secrets.json`, as in the app). seed.sh
-creates it with projects "Dummy shop" (4 connections) and "Other project"
-(cache.sqlite) when it does not exist; delete the directory and re-run seed.sh to reset.
-Go tests use a temporary data dir.
+`testdata/appdata/` is an app-state dir for debug builds:
+
+    DBVIEWER_DATA_DIR=testdata/appdata cargo run
+
+seed.sh (which needs Go) creates it with projects "Dummy shop" (4 connections) and "Other
+project" (cache.sqlite) when it does not exist; delete the directory and re-run seed.sh to reset.
+`cargo test -p dbviewer-core --test live` runs against these databases and skips what is not
+running.
