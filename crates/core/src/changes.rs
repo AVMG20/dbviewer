@@ -166,13 +166,15 @@ pub(crate) fn apply(pool: &Arc<Pool>, cs: &ChangeSet, cols: &[Column]) -> Result
                     })
                 } else {
                     total += n;
-                    None
+                    changed_value(pool.driver, &mut c)
                 }
             }
         };
-        if let Some(msg) = failure {
+        if let Some(mut msg) = failure {
             if c.batch("ROLLBACK").is_err() {
                 c.discard();
+            } else if let Some(engine) = no_transactions(pool, &mut c, cs).filter(|_| i > 0) {
+                msg.push_str(&format!(" ({engine} tables have no transactions: the {i} statement(s) before this one were kept. Reload before saving again.)"));
             }
             res.ok = false;
             res.failed_index = Some(i);
@@ -198,6 +200,30 @@ pub(crate) fn apply(pool: &Arc<Pool>, cs: &ChangeSet, cols: &[Column]) -> Result
     res.rows_affected = total;
     res.duration_ms = elapsed_ms(start);
     Ok(res)
+}
+
+/// Without strict mode MySQL stores something else than it was given (cut off, 0, '0000-00-00')
+/// and only warns: tells what, so the save can be rolled back.
+fn changed_value(d: Driver, c: &mut crate::driver::Conn) -> Option<String> {
+    if d != Driver::Mysql {
+        return None;
+    }
+    // bad null, out of range, truncated, truncated incorrect value, no default, incorrect value, too long
+    const CODES: &[i64] = &[1048, 1264, 1265, 1292, 1364, 1366, 1406];
+    let rows = c.rows("SHOW WARNINGS", &[]).ok()?;
+    let r = rows.iter().find(|r| r.len() > 2 && CODES.contains(&r[1].i()))?;
+    Some(format!("the server would store another value: {}", r[2].s()))
+}
+
+/// The storage engine of the table when it can't roll back (MyISAM, …).
+fn no_transactions(pool: &Pool, c: &mut crate::driver::Conn, cs: &ChangeSet) -> Option<String> {
+    if pool.driver != Driver::Mysql {
+        return None;
+    }
+    let sql = "SELECT t.engine FROM information_schema.tables t JOIN information_schema.engines e ON e.engine = t.engine
+WHERE t.table_schema = ? AND t.table_name = ? AND COALESCE(e.transactions, 'NO') <> 'YES'";
+    let rows = c.rows(sql, &[Param::Text(pool.schema(&cs.schema)), Param::Text(cs.table.clone())]).ok()?;
+    rows.first().and_then(|r| r.first()).map(|v| v.s())
 }
 
 /// Renders rows as INSERT or UPDATE statements. `cols`: table metadata (empty for ad-hoc results).
@@ -475,7 +501,8 @@ pub(crate) fn apply_structure(pool: &Arc<Pool>, stmts: Vec<String>) -> Result<Ap
                 msg.push_str(&format!(" (MySQL DDL is not transactional: the {i} statement(s) before this one were applied)"));
             }
             res.failed_index = Some(i);
-            res.executed = i;
+            // what stays done
+            res.executed = if tx { 0 } else { i };
             res.error = msg;
             res.duration_ms = elapsed_ms(start);
             return Ok(res);

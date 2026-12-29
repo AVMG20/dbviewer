@@ -97,8 +97,7 @@ impl ConsoleView {
         let busy = self.running.is_some();
         let list_shown = layout::visible(Pane::History, cx);
         // a narrow console has no room for all the labels
-        let sidebar = if layout::visible(Pane::Sidebar, cx) { layout::size_of(Pane::Sidebar, window, cx) } else { px(0.) };
-        let narrow = window.viewport_size().width - sidebar < u(760.).to_pixels(window.rem_size());
+        let narrow = layout::narrower_than(760., window, cx);
         let action = |id: &'static str, icon: DIcon, label: &'static str, tip: &'static str| Button::new(id).small().ghost().icon(Icon::new(icon)).label(label).tooltip(tip);
         let minor = |id: &'static str, icon: DIcon, label: &'static str, tip: &'static str| if narrow { data_ui::icon_button(id, icon, tip) } else { action(id, icon, label, tip) };
         let schema_label = match (self.schema.is_empty(), self.driver) {
@@ -106,6 +105,7 @@ impl ConsoleView {
             (true, Driver::Sqlite) => "main".to_string(),
             (true, _) => "default".to_string(),
         };
+        let schema_label = if narrow { crate::grid::truncate_chars(&schema_label, 12) } else { schema_label };
         let (schemas, current, weak) = (self.schemas.clone(), self.schema.clone(), cx.entity().downgrade());
         h_flex()
             .h(u(44.))

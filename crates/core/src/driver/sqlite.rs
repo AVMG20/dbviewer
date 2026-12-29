@@ -36,6 +36,11 @@ fn cell_of(v: ValueRef) -> Cell {
     }
 }
 
+fn writes_rows(sql: &str) -> bool {
+    let toks = crate::sqltok::tokenize(Driver::Sqlite, sql).tokens;
+    matches!(crate::sqltok::classify(Driver::Sqlite, &toks).main.as_str(), "insert" | "update" | "delete" | "replace")
+}
+
 impl LiteConn {
     pub fn connect(cfg: &ConnectionConfig, read_only: bool) -> Result<LiteConn> {
         let path = expand_home(cfg.file_path.trim());
@@ -70,7 +75,8 @@ impl LiteConn {
             let affected = stmt.execute(rusqlite::params_from_iter(vals.iter()))?;
             return Ok(Outcome {
                 has_result_set: false,
-                affected: Some(affected as u64),
+                // SQLite repeats the count of the last write for CREATE, BEGIN, COMMIT, …
+                affected: writes_rows(sql).then_some(affected as u64),
                 stopped: false,
             });
         }

@@ -99,7 +99,7 @@ impl Render for SaveView {
                 h_flex()
                     .gap_2()
                     .justify_end()
-                    .child(Button::new("save-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
+                    .child(Button::new("save-cancel").label("Cancel").disabled(self.applying).on_click(|_, window, cx| window.close_dialog(cx)))
                     .child({
                         let b = Button::new("save-apply").label(if self.applying { "Applying…" } else { "Apply changes" }).loading(self.applying);
                         let b = if self.red { b.danger() } else { b.primary() };
@@ -133,7 +133,15 @@ pub fn open_save_dialog(
                     let height = (lines as f32 * 20. + 24.).clamp(84., 320.);
                     let editor = sql_view(text, window, cx);
                     let view = cx.new(|_| SaveView { cs, editor, count: stmts.len(), height, red, applying: false, error: None, on_done });
-                    window.open_dialog(cx, move |d, _, _| d.title("Save changes").w(px(720.)).child(view.clone()));
+                    window.open_dialog(cx, move |d, _, _| {
+                        // stays until the outcome is known: the tab has to hear about it
+                        let (busy, busy2) = (view.clone(), view.clone());
+                        d.title("Save changes")
+                            .w(px(720.))
+                            .on_ok(move |_, _, cx| !busy.read(cx).applying)
+                            .on_cancel(move |_, _, cx| !busy2.read(cx).applying)
+                            .child(view.clone())
+                    });
                 }
                 Err(e) => window.push_notification(format!("Cannot preview changes: {e}"), cx),
             })
@@ -487,6 +495,7 @@ pub struct FindView {
     mode: &'static str,
     case_sensitive: bool,
     search_id: Option<String>,
+    stopped: bool,
     progress: Option<FindProgress>,
     results: Vec<FindResult>,
     error: Option<String>,
@@ -520,6 +529,7 @@ impl FindView {
         self.term_mode = self.mode;
         self.term_case = self.case_sensitive;
         self.search_id = Some(id.clone());
+        self.stopped = false;
         self.results.clear();
         self.error = None;
         self.progress = None;
@@ -569,6 +579,7 @@ impl FindView {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if let Some(id) = self.search_id.take() {
             state::run(cx, move |core| core.cancel_query(&id)).detach();
+            self.stopped = true;
             cx.notify();
         }
     }
@@ -635,7 +646,7 @@ impl Render for FindView {
                     .border_1()
                     .border_color(theme.border)
                     .when(self.results.is_empty() && !running, |el| {
-                        el.child(div().p_3().child(data_ui::muted(if self.term.is_empty() { "Search every text column of this schema." } else { "No matches." }, cx)))
+                        el.child(div().p_3().child(data_ui::muted(if self.stopped { "Stopped." } else if self.term.is_empty() { "Search every text column of this schema." } else { "No matches." }, cx)))
                     })
                     .children(self.results.iter().enumerate().map(|(i, r)| {
                         let hover = theme.list_hover;
@@ -706,6 +717,7 @@ pub fn open_find_dialog(
             mode: "contains",
             case_sensitive: false,
             search_id: None,
+            stopped: false,
             progress: None,
             results: Vec::new(),
             error: None,

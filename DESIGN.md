@@ -82,6 +82,8 @@ on top, results below, draggable divider.
   (`ConsoleView::linked`), else it saves a new one.
 - **Parameters** (`sqlparam.rs`): `:name` in a query asks for its value when it runs. It is filled in
   as a literal before anything else looks at the SQL, so the history has the query as it ran.
+- **Sessions** (`query.rs`): a console keeps one database session. Core follows its transaction and
+  `USE`; when the connection goes away with a transaction open the next run says so and runs nothing.
 - **Confirmations**: writes on red connections and UPDATE / DELETE without WHERE. For a single-table
   statement the dialog counts the matching rows, outside the console's session.
 - **AI** (⌘\): a small prompt box between the lines at the cursor. It changes the statement at the
@@ -93,6 +95,10 @@ on top, results below, draggable divider.
   in the name (`saved_queries.rs`).
 - Saved in ui_state as `rs:console:<conn>:<tab id>` (text, history). Old `rs:thread:…` documents
   are opened as a console: their SQL becomes the history.
+
+**Grid edits**: a row index means nothing after the rows are replaced (`DataGrid::generation`), so what
+stays open meanwhile (value dialog, record panel) checks it before it writes. Nothing can be staged
+while a page loads, and whatever would drop staged edits asks first.
 
 The **table view filter bar** takes plain language too: if the WHERE input text doesn't look like SQL,
 it shows an "Ask AI" affordance and turns the sentence into a WHERE clause (AiTask::Filter).

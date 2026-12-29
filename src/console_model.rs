@@ -17,6 +17,8 @@ pub struct ResultEntry {
     pub label: SharedString,
     pub result: QueryResult,
     pub grid: Option<Entity<DataGrid>>,
+    /// The schema it ran in: a `USE` in the script (or the picker since) changes the console's.
+    pub schema: String,
     /// The other rows can be fetched by running the statement again (see `can_page`).
     pub pageable: bool,
     /// The grid's event subscription: dropped together with the result.

@@ -892,3 +892,92 @@ CREATE TABLE IF NOT EXISTS catalog_product_entity_text (value_id INTEGER PRIMARY
     let r = q(&c, &cfg.id, &ans.sql);
     assert!(r[0].error.is_empty(), "{}", r[0].error);
 }
+
+/// A transaction that went away with its connection is reported, never silently replaced.
+fn lost_transaction(c: &Core, conn: &str) {
+    let run = |sql: &str| c.run_query(&QueryRequest { conn_id: conn.into(), session_id: "tx".into(), sql: sql.into(), ..Default::default() });
+    let ok = |sql: &str| assert_eq!(run(sql).unwrap()[0].error, "", "{sql}");
+    ok("begin");
+    ok("select 1");
+    c.disconnect(conn).unwrap();
+    c.connect(conn, None).unwrap();
+    let e = run("commit").unwrap_err();
+    assert!(e.message.contains("transaction was open"), "{e}");
+    ok("select 1");
+    // finished ones are nobody's business
+    ok("begin");
+    ok("commit");
+    c.disconnect(conn).unwrap();
+    c.connect(conn, None).unwrap();
+    ok("select 1");
+    c.close_session("tx");
+}
+
+#[test]
+fn lost_transactions_are_reported() {
+    let c = core("tx");
+    if let Some(cfg) = sqlite_conn(&c, false) {
+        lost_transaction(&c, &cfg.id);
+    }
+    if let Some(cfg) = mysql_conn(&c, "dbviewer_dummy", false) {
+        lost_transaction(&c, &cfg.id);
+        let run = |id: &str, sql: &str| c.run_query(&QueryRequest { conn_id: cfg.id.clone(), session_id: "tx".into(), query_id: id.into(), sql: sql.into(), ..Default::default() }).unwrap();
+        // the server drops an idle connection
+        run("", "set wait_timeout = 1; begin");
+        std::thread::sleep(std::time::Duration::from_millis(2500));
+        let r = run("", "select 1");
+        assert!(r[0].error.contains("transaction was open"), "{r:?}");
+        assert_eq!(run("", "select 1")[0].error, "");
+        // stopping a query keeps the session, and USE is followed
+        run("", "set @x = 7; use dbviewer_dummy_ro");
+        std::thread::scope(|s| {
+            let t = s.spawn(|| run("slow", "select sleep(20)"));
+            std::thread::sleep(std::time::Duration::from_millis(700));
+            assert!(c.cancel_query("slow"));
+            assert!(t.join().unwrap()[0].error.starts_with("canceled"));
+        });
+        let r = run("", "select @x, database()");
+        assert_eq!(r[0].rows[0], [Value::Int { v: 7 }, Value::text("dbviewer_dummy_ro")]);
+    }
+}
+
+/// Filtering by a value shows the rows that have it; defaults don't make a column read-only.
+#[test]
+fn mysql_filters_and_saves() {
+    let c = core("filters");
+    let Some(cfg) = mysql_conn(&c, "dbviewer_dummy", false) else { return };
+    let t = format!("zz_live_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let make = format!("create table {t} (id int primary key, ok tinyint(1), b binary(2), j json, s varchar(3), at timestamp default current_timestamp on update current_timestamp, g int generated always as (id + 1))");
+    q(&c, &cfg.id, &make);
+    q(&c, &cfg.id, &format!("insert into {t} (id, ok, b, j, s) values (1, 1, x'0102', '{{\"a\": [1, 2]}}', 'a'), (2, 0, x'0103', '[]', 'b')"));
+    let ids = |column: &str, op: FilterOp, value: &str| {
+        let f = ColumnFilter { column: column.into(), op, value: value.into(), values: vec![value.into()] };
+        let r = c.fetch_page(&PageRequest { conn_id: cfg.id.clone(), table: t.clone(), column_filters: vec![f], ..Default::default() }).unwrap();
+        r.rows.iter().map(|r| r[0].clone()).collect::<Vec<_>>()
+    };
+    let (one, two) = (vec![Value::Int { v: 1 }], vec![Value::Int { v: 2 }]);
+    assert_eq!(ids("ok", FilterOp::Eq, "true"), one);
+    assert_eq!(ids("ok", FilterOp::Ne, "true"), two);
+    assert_eq!(ids("ok", FilterOp::In, "false"), two);
+    assert_eq!(ids("b", FilterOp::Eq, "0x0102"), one);
+    assert_eq!(ids("j", FilterOp::Eq, r#"{"a": [1, 2]}"#), one);
+    assert_eq!(ids("s", FilterOp::Eq, "b"), two);
+
+    let save = |column: &str, v: &str| {
+        let up = |id: i64, column: &str, v: &str| RowUpdate { pk: [("id".to_string(), Value::Int { v: id })].into(), set: [(column.to_string(), Value::text(v))].into() };
+        c.apply_changes(&ChangeSet { conn_id: cfg.id.clone(), table: t.clone(), updates: vec![up(1, column, v)], ..Default::default() })
+    };
+    assert!(save("at", "2026-01-02 03:04:05").unwrap().ok);
+    assert!(save("g", "5").is_err());
+    // a server without strict mode would cut this off and only warn
+    let lax = c.save_connection(ConnectionConfig { params: [("sql_mode".to_string(), String::new())].into(), ..c.get_connection(&cfg.id).unwrap() }).unwrap();
+    let mode = &q(&c, &lax.id, "select @@sql_mode")[0].rows[0][0];
+    if *mode == Value::text("") {
+        let r = save("s", "too long").unwrap();
+        assert!(!r.ok && r.error.contains("another value"), "{r:?}");
+        assert_eq!(ids("s", FilterOp::Eq, "a"), one);
+    } else {
+        eprintln!("skip: sql_mode stayed {mode:?}");
+    }
+    q(&c, &cfg.id, &format!("drop table {t}"));
+}

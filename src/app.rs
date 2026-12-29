@@ -297,7 +297,12 @@ impl DbApp {
             layout::save(cx);
             weak.update(cx, |this, cx| this.save_tabs(cx)).ok();
             state::flush_writes();
-            true
+            // staged edits would be gone: ask, and close from there
+            let asked = weak.update(cx, |this, cx| this.dirty_tabs(cx).is_some()).unwrap_or(false);
+            if asked {
+                weak.update(cx, |this, cx| this.unless_dirty("Close and discard", window, cx, |window, _| window.remove_window())).ok();
+            }
+            !asked
         });
 
         let mut this = DbApp {
@@ -475,6 +480,24 @@ impl DbApp {
                     && tab.view.is_dirty(cx)
                 {
                     tab.spec.preview = false;
+                    self.save_tabs(cx);
+                }
+                // the tab went to another table (foreign key, back / forward)
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.spec.id == tab_id)
+                    && let TabView::Table(v) = &tab.view
+                    && *v.read(cx).table_ref() != tab.spec.table_ref()
+                {
+                    let t = v.read(cx).table_ref().clone();
+                    (tab.spec.conn_id, tab.spec.schema, tab.spec.table) = (t.conn_id, t.schema, t.table);
+                    self.save_tabs(cx);
+                    self.sync_active(window, cx);
+                }
+                // the console switched to another schema
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.spec.id == tab_id)
+                    && let TabView::Console(v) = &tab.view
+                    && v.read(cx).schema() != tab.spec.schema
+                {
+                    tab.spec.schema = v.read(cx).schema().to_string();
                     self.save_tabs(cx);
                 }
                 self.sync_title(window, cx);
@@ -740,6 +763,33 @@ impl DbApp {
         self.remove_tab(ix, window, cx);
     }
 
+    /// Names the tabs with staged edits (`None` = there are none).
+    fn dirty_tabs(&self, cx: &App) -> Option<String> {
+        let names: Vec<String> = self.tabs.iter().filter(|t| t.view.is_dirty(cx)).map(|t| format!("“{}”", t.view.title(cx))).collect();
+        match names.len() {
+            0 => None,
+            1 => Some(format!("{} has unsaved changes.", names[0])),
+            _ => Some(format!("{} have unsaved changes.", names.join(", "))),
+        }
+    }
+
+    /// Does what drops all tabs; asks first when that loses staged edits.
+    fn unless_dirty(&mut self, ok: &'static str, window: &mut Window, cx: &mut Context<Self>, then: impl Fn(&mut Window, &mut App) + 'static) {
+        match self.dirty_tabs(cx) {
+            // asked already (⌘Q twice)
+            Some(_) if window.has_active_dialog(cx) => {}
+            Some(text) => confirm(window, cx, "Discard changes?", text, ok, true, then),
+            None => window.defer(cx, then),
+        }
+    }
+
+    fn switch_project(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if id == self.project_id {
+            return;
+        }
+        self.unless_dirty("Switch and discard", window, cx, move |_, cx| shell_workspace::ws(cx).update(cx, |ws, cx| ws.switch_project(&id, cx)));
+    }
+
     fn remove_tab(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         let was_active = self.active == Some(ix);
         self.tabs.remove(ix);
@@ -864,7 +914,9 @@ impl DbApp {
     // -------------------------------------------------------------- projects
 
     fn new_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        prompt_text(window, cx, "New project", "Project name", "", "Create", |name, window, cx| {
+        let weak = cx.entity().downgrade();
+        prompt_text(window, cx, "New project", "Project name", "", "Create", move |name, window, cx| {
+            let weak = weak.clone();
             let name = name.trim().to_string();
             if name.is_empty() {
                 return;
@@ -874,10 +926,10 @@ impl DbApp {
                 .spawn(cx, async move |cx| {
                     let res = task.await;
                     cx.update(|window, cx| match res {
-                        Ok(p) => shell_workspace::ws(cx).update(cx, |ws, cx| {
-                            ws.reload_projects(cx);
-                            ws.switch_project(&p.id, cx);
-                        }),
+                        Ok(p) => {
+                            shell_workspace::ws(cx).update(cx, |ws, cx| ws.reload_projects(cx));
+                            weak.update(cx, |this, cx| this.switch_project(p.id, window, cx)).ok();
+                        }
                         Err(e) => notify_error(window, cx, e.message),
                     })
                     .ok();
@@ -1017,7 +1069,7 @@ impl DbApp {
                 this.focus_main(window, cx);
             }
             match ev {
-                SwitcherEvent::Switch(id) => shell_workspace::ws(cx).update(cx, |ws, cx| ws.switch_project(id, cx)),
+                SwitcherEvent::Switch(id) => this.switch_project(id.clone(), window, cx),
                 SwitcherEvent::New => this.new_project(window, cx),
                 SwitcherEvent::Rename => this.rename_project(window, cx),
                 SwitcherEvent::Delete => this.delete_project(window, cx),
@@ -1064,7 +1116,7 @@ impl DbApp {
                     }
                 }
             }
-            PaletteItem::Project(id) => shell_workspace::ws(cx).update(cx, |ws, cx| ws.switch_project(&id, cx)),
+            PaletteItem::Project(id) => self.switch_project(id, window, cx),
             PaletteItem::Action(id) => crate::palette::run_action(id, window, cx),
         }
     }
@@ -1446,6 +1498,7 @@ impl Render for DbApp {
         v_flex()
             .id("dbviewer")
             .key_context("DbApp")
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.unless_dirty("Quit and discard", window, cx, |_, cx| cx.quit())))
             .track_focus(&self.focus_handle)
             .relative()
             .size_full()
@@ -1573,6 +1626,46 @@ impl DbApp {
                 }
             }
             "notify" => notify_error(window, cx, arg.to_string()),
+            "wait" => {}
+            "proj" => shell_workspace::ws(cx).update(cx, |ws, cx| ws.switch_project(arg, cx)),
+            "setred" => {
+                let core = state::core(cx);
+                let mut c = core.get_connection(arg).unwrap();
+                c.color = dbviewer_core::ConnColor::Red;
+                core.save_connection(c).unwrap();
+                shell_workspace::ws(cx).update(cx, |ws, cx| ws.reload(cx));
+            }
+            "size" => window.resize(size(px(p[0].parse().unwrap_or(860.)), px(p[1].parse().unwrap_or(520.)))),
+            "click" | "dbl" | "rclick" | "cmdclick" => {
+                let position = point(px(p[0].parse().unwrap_or(0.)), px(p[1].parse().unwrap_or(0.)));
+                let button = if cmd == "rclick" { MouseButton::Right } else { MouseButton::Left };
+                let modifiers = if cmd == "cmdclick" { Modifiers::command() } else { Modifiers::default() };
+                let n = if cmd == "dbl" { 2 } else { 1 };
+                window.spawn(cx, async move |cx| {
+                    let mut evs = vec![PlatformInput::MouseMove(MouseMoveEvent { position, modifiers, ..Default::default() })];
+                    for c in 1..=n {
+                        evs.push(PlatformInput::MouseDown(MouseDownEvent { button, position, modifiers, click_count: c, first_mouse: false }));
+                        evs.push(PlatformInput::MouseUp(MouseUpEvent { button, position, modifiers, click_count: c }));
+                    }
+                    for ev in evs {
+                        cx.update(|window, cx| { window.dispatch_event(ev, cx); }).ok();
+                        cx.background_executor().timer(std::time::Duration::from_millis(40)).await;
+                        cx.update(|window, cx| window.draw(cx).clear(cx)).ok();
+                    }
+                }).detach();
+            }
+            "type" => {
+                let t = arg.to_string();
+                window.spawn(cx, async move |cx| {
+                    for ch in t.chars() {
+                        let key = if ch == ' ' { "space".to_string() } else { ch.to_string() };
+                        if let Ok(ks) = Keystroke::parse(Box::leak(key.into_boxed_str())) { cx.update(|window, cx| { window.dispatch_keystroke(ks, cx); }).ok(); }
+                        cx.background_executor().timer(std::time::Duration::from_millis(30)).await;
+                        cx.update(|window, cx| window.draw(cx).clear(cx)).ok();
+                    }
+                }).detach();
+            }
+            "clip" => cx.write_to_clipboard(ClipboardItem::new_string(arg.to_string())),
             _ => eprintln!("dbg: unknown {cmd}"),
         }
         cx.notify();

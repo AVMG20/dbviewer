@@ -78,7 +78,55 @@ struct Session {
     conn: Option<PooledConn>,
     schema: String,
     last_used: Instant,
+    /// The user opened a transaction that is not committed or rolled back yet.
+    open: bool,
+    /// `SET autocommit = 0`: every write opens one.
+    manual: bool,
+    /// The connection went away with a transaction open, and the user doesn't know yet.
+    lost: bool,
 }
+
+impl Session {
+    fn new(conn_id: &str) -> Session {
+        Session { conn_id: conn_id.into(), conn: None, schema: String::new(), last_used: Instant::now(), open: false, manual: false, lost: false }
+    }
+
+    /// Drops the connection; the server rolls back what was open on it.
+    fn drop_conn(&mut self) {
+        if let Some(mut c) = self.conn.take() {
+            c.discard();
+        }
+        self.schema.clear();
+        self.lost |= self.open;
+        (self.open, self.manual) = (false, false);
+    }
+
+    /// Follows the transaction state after a statement that worked.
+    fn ran(&mut self, d: Driver, class: &sqltok::Class, toks: &[sqltok::Token]) {
+        let has = |w: &str| toks.iter().any(|t| t.is(w));
+        match class.first.as_str() {
+            "begin" => self.open = true,
+            "start" => self.open = has("transaction") || self.open,
+            "commit" | "end" | "abort" => self.open = false,
+            "rollback" => self.open &= has("to"),
+            "set" if has("autocommit") => {
+                self.manual = toks.iter().any(|t| t.text == "0" || t.is("off") || t.is("false"));
+                self.open &= self.manual;
+            }
+            // MySQL commits before these
+            "create" | "alter" | "drop" | "truncate" | "rename" if d == Driver::Mysql && !has("temporary") => self.open = false,
+            _ if self.manual && class.read_only != "" => self.open = true,
+            _ => {}
+        }
+        if d == Driver::Mysql && class.first == "use" {
+            if let Some(name) = toks.get(1) {
+                self.schema = sqltok::ident_text(name);
+            }
+        }
+    }
+}
+
+pub(crate) const LOST: &str = "The connection was lost while a transaction was open, so the server rolled its changes back.";
 
 #[derive(Default)]
 pub(crate) struct Runner {
@@ -134,8 +182,18 @@ impl Runner {
         for id in ids {
             let s = self.sessions.lock().unwrap().get(&id).cloned();
             if let Some(s) = s {
-                let same = s.try_lock().map(|g| g.conn_id == conn_id).unwrap_or(false);
-                if same {
+                let mut same = false;
+                let mut open = false;
+                if let Ok(mut g) = s.try_lock() {
+                    same = g.conn_id == conn_id;
+                    if same {
+                        g.drop_conn();
+                        open = g.lost;
+                    }
+                }
+                if same && open {
+                    // stays, to tell the console on its next run
+                } else if same {
                     self.close_session(&id);
                 } else {
                     // busy: detach it; the running statement was cancelled above
@@ -144,9 +202,7 @@ impl Runner {
                     std::thread::spawn(move || {
                         let mut g = s2.lock().unwrap();
                         if g.conn_id == conn_id {
-                            if let Some(mut c) = g.conn.take() {
-                                c.discard();
-                            }
+                            g.drop_conn();
                         }
                     });
                 }
@@ -159,10 +215,9 @@ impl Runner {
         let mut m = self.sessions.lock().unwrap();
         m.retain(|_, s| match s.try_lock() {
             Ok(mut g) => {
-                if g.last_used.elapsed() > SESSION_IDLE {
-                    if let Some(mut c) = g.conn.take() {
-                        c.discard();
-                    }
+                // an open transaction is not given up behind the user's back
+                if g.last_used.elapsed() > SESSION_IDLE && !g.open && !g.lost {
+                    g.drop_conn();
                     false
                 } else {
                     true
@@ -180,6 +235,20 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// After a statement: follows the transaction, or tells it was lost with the connection.
+    fn track(&self, d: Driver, class: &sqltok::Class, toks: &[sqltok::Token], res: &mut QueryResult) {
+        let Some(s) = &self.session else { return };
+        let mut g = s.lock().unwrap();
+        if g.conn.is_none() {
+            g.drop_conn();
+            if std::mem::take(&mut g.lost) {
+                res.error = format!("{}\n{LOST}", if res.error.is_empty() { "connection lost" } else { &res.error });
+            }
+        } else if res.error.is_empty() {
+            g.ran(d, class, toks);
+        }
+    }
+
     pub fn with<T>(&mut self, f: impl FnOnce(&mut Option<PooledConn>) -> T) -> T {
         match &self.session {
             Some(s) => {
@@ -211,25 +280,18 @@ impl Runner {
             let mut m = self.sessions.lock().unwrap();
             let s = m
                 .entry(session_id.to_string())
-                .or_insert_with(|| {
-                    Arc::new(Mutex::new(Session {
-                        conn_id: pool.cfg.id.clone(),
-                        conn: None,
-                        schema: String::new(),
-                        last_used: Instant::now(),
-                    }))
-                })
+                .or_insert_with(|| Arc::new(Mutex::new(Session::new(&pool.cfg.id))))
                 .clone();
             s
         };
         {
             let mut g = s.lock().unwrap();
             if g.conn_id != pool.cfg.id || g.conn.as_ref().is_some_and(|c| c.pool.id != pool.id) {
-                if let Some(mut c) = g.conn.take() {
-                    c.discard();
-                }
+                g.drop_conn();
                 g.conn_id = pool.cfg.id.clone();
-                g.schema.clear();
+            }
+            if std::mem::take(&mut g.lost) {
+                return Err(err(ErrorCode::Db, format!("{LOST} Nothing ran now; run it again to start over in a new session.")));
             }
             if g.conn.is_none() {
                 let mut c = pool.get()?;
@@ -441,6 +503,23 @@ impl Builder {
         self.params.push(v.into());
         placeholder(self.d, self.params.len())
     }
+
+    /// `v` to compare with the column: as text for the server to convert, except where that gives
+    /// another value (MySQL reads 'true' as 0) or nothing (binary, JSON).
+    fn value(&mut self, v: &str, col: &Column) -> Result<String> {
+        if self.d == Driver::Postgres || !matches!(col.kind, ValueKind::Bool | ValueKind::Binary | ValueKind::Json) {
+            return Ok(self.arg(v.to_string()));
+        }
+        if col.kind == ValueKind::Json {
+            let p = self.arg(v.to_string());
+            let json = self.d == Driver::Mysql && serde_json::from_str::<serde::de::IgnoredAny>(v).is_ok();
+            return Ok(if json { format!("CAST({p} AS JSON)") } else { p });
+        }
+        Ok(match decode_value(&Value::text(v), col, self.d)? {
+            Bind::Val(p) => self.arg(p),
+            Bind::Default => self.arg(v.to_string()),
+        })
+    }
 }
 
 pub(crate) fn like_escape(s: &str) -> String {
@@ -472,15 +551,15 @@ fn build_where(b: &mut Builder, req: &PageRequest, cols: &[Column]) -> Result<St
         let esc = esc_clause(d);
         let v = f.value.clone();
         let part = match f.op {
-            FilterOp::Eq => format!("{q} = {}", b.arg(v)),
+            FilterOp::Eq => format!("{q} = {}", b.value(&v, col)?),
             FilterOp::Ne => {
-                let p = b.arg(v);
+                let p = b.value(&v, col)?;
                 format!("({q} <> {p} OR {q} IS NULL)")
             }
-            FilterOp::Gt => format!("{q} > {}", b.arg(v)),
-            FilterOp::Gte => format!("{q} >= {}", b.arg(v)),
-            FilterOp::Lt => format!("{q} < {}", b.arg(v)),
-            FilterOp::Lte => format!("{q} <= {}", b.arg(v)),
+            FilterOp::Gt => format!("{q} > {}", b.value(&v, col)?),
+            FilterOp::Gte => format!("{q} >= {}", b.value(&v, col)?),
+            FilterOp::Lt => format!("{q} < {}", b.value(&v, col)?),
+            FilterOp::Lte => format!("{q} <= {}", b.value(&v, col)?),
             FilterOp::Contains => format!("{text} {like} {}{esc}", b.arg(format!("%{}%", like_escape(&v)))),
             FilterOp::NotContains => {
                 let p = b.arg(format!("%{}%", like_escape(&v)));
@@ -496,7 +575,7 @@ fn build_where(b: &mut Builder, req: &PageRequest, cols: &[Column]) -> Result<St
                 if f.values.is_empty() {
                     return Err(invalid(format!("filter on {} needs values", f.column)));
                 }
-                let ph: Vec<String> = f.values.iter().map(|x| b.arg(x.clone())).collect();
+                let ph: Vec<String> = f.values.iter().map(|x| b.value(x, col)).collect::<Result<_>>()?;
                 let op = if f.op == FilterOp::NotIn { "NOT IN" } else { "IN" };
                 format!("{q} {op} ({})", ph.join(", "))
             }
@@ -504,8 +583,8 @@ fn build_where(b: &mut Builder, req: &PageRequest, cols: &[Column]) -> Result<St
                 if f.values.len() != 2 {
                     return Err(invalid(format!("between on {} needs 2 values", f.column)));
                 }
-                let a = b.arg(f.values[0].clone());
-                let c = b.arg(f.values[1].clone());
+                let a = b.value(&f.values[0], col)?;
+                let c = b.value(&f.values[1], col)?;
                 format!("{q} BETWEEN {a} AND {c}")
             }
         };
@@ -756,8 +835,7 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
     if ranges.is_empty() {
         return Err(invalid("no SQL to run"));
     }
-    let stmts: Vec<(String, sqltok::Class)> =
-        ranges.iter().map(|r| (req.sql[r.start..r.end].to_string(), sqltok::classify(d, &r.tokens))).collect();
+    let stmts: Vec<(String, sqltok::Class)> = ranges.iter().map(|r| (req.sql[r.start..r.end].to_string(), sqltok::classify(d, &r.tokens))).collect();
     let unterminated = sqltok::tokenize(d, &req.sql).unterminated;
     if pool.read_only {
         for (i, (_, cl)) in stmts.iter().enumerate() {
@@ -814,7 +892,10 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
             };
             track.run.clear_handle();
             if let Some(c) = slot.as_ref() {
-                let broken = c.is_broken() || (!res.error.is_empty() && track.run.canceled() && d == Driver::Mysql);
+                // MySQL: a KILL QUERY that did not stop this statement could still hit the next one
+                let killed = res.error.contains("1317");
+                let gone = !res.error.is_empty() && crate::conn::is_conn_lost(&Error::db(&res.error));
+                let broken = gone || c.is_broken() || (!res.error.is_empty() && !killed && track.run.canceled() && d == Driver::Mysql);
                 let stale = res.error.is_empty() && d == Driver::Postgres && matches!(class.first.as_str(), "discard" | "deallocate");
                 if broken || stale {
                     *slot = None; // the session starts fresh next time
@@ -822,11 +903,13 @@ pub(crate) fn run(ctx: &ConsoleCtx, pool: &Arc<Pool>, req: &QueryRequest) -> Res
             }
             res
         });
-        if track.run.canceled() && (!res.error.is_empty() || class.returns_rows) {
+        let stopped = track.run.canceled() && (!res.error.is_empty() || class.returns_rows);
+        if stopped {
             res.error = "canceled: query canceled".into();
             res.rows.clear();
             res.has_result_set = false;
         }
+        lease.track(d, class, &ranges[i].tokens, &mut res);
         res.query_id = req.query_id.clone();
         res.index = i;
         let n = if res.has_result_set { res.rows.len() as i64 } else { res.rows_affected };
@@ -960,11 +1043,15 @@ fn find_cond(d: Driver, col: &str, ph: &str, mode: &str, term: &str, cs: bool) -
     }
 }
 
+/// The columns the term was found in. When a row matched for the server but not here (it ignores
+/// accents, say), all searched columns: opening the hit must show every row that was counted.
 fn matched_columns(rows: &[Vec<Value>], cols: &[Column], term: &str, mode: &str, cs: bool) -> Vec<String> {
     let needle = if cs { term.to_string() } else { term.to_lowercase() };
     let mut hit = vec![false; cols.len()];
+    let mut all = false;
     for r in rows {
-        for (i, v) in r.iter().enumerate() {
+        let mut found = false;
+        for (i, (v, _)) in r.iter().zip(cols).enumerate().filter(|(_, (_, c))| searchable(c.kind)) {
             let s = match v {
                 Value::Text { v } => v.as_str(),
                 Value::LongText { text, .. } => text.as_str(),
@@ -976,12 +1063,12 @@ fn matched_columns(rows: &[Vec<Value>], cols: &[Column], term: &str, mode: &str,
                 "starts_with" => s.starts_with(&needle),
                 _ => s.contains(&needle),
             };
-            if ok && i < hit.len() {
-                hit[i] = true;
-            }
+            hit[i] |= ok;
+            found |= ok;
         }
+        all |= !found;
     }
-    cols.iter().zip(hit).filter(|(_, h)| *h).map(|(c, _)| c.name.clone()).collect()
+    cols.iter().zip(hit).filter(|(c, h)| *h || (all && searchable(c.kind))).map(|(c, _)| c.name.clone()).collect()
 }
 
 pub(crate) fn find(

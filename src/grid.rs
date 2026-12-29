@@ -16,7 +16,7 @@ use dbviewer_core::{
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::*;
-use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
+use gpui_component::input::{Editor, EditorState, IndentInline, Input, InputEvent, InputState, OutdentInline};
 use gpui_component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, IconNamed as _, Sizable as _, WindowExt as _, h_flex};
@@ -80,6 +80,8 @@ pub struct GridColumn {
     pub fk: Option<FkRef>,
     pub has_default: bool,
     pub auto_increment: bool,
+    /// The database computes it; it can't be written.
+    pub generated: bool,
 }
 
 impl GridColumn {
@@ -93,6 +95,7 @@ impl GridColumn {
             fk: c.fk.clone(),
             has_default: false,
             auto_increment: false,
+            generated: false,
         }
     }
 }
@@ -237,6 +240,8 @@ struct EditSnap {
 
 pub struct DataGrid {
     focus: FocusHandle,
+    /// Changes when the rows are replaced: a row index from before means nothing then.
+    generation: u64,
     columns: Vec<GridColumn>,
     widths: Vec<Pixels>,
     rows: Vec<Vec<Value>>,
@@ -302,6 +307,7 @@ impl DataGrid {
     pub fn new(cx: &mut Context<Self>) -> Self {
         DataGrid {
             focus: cx.focus_handle(),
+            generation: 0,
             columns: Vec::new(),
             widths: Vec::new(),
             rows: Vec::new(),
@@ -358,6 +364,7 @@ impl DataGrid {
                 if let Some(m) = meta.get(&c.name) {
                     c.has_default |= m.has_default;
                     c.auto_increment |= m.auto_increment;
+                    c.generated |= m.generated;
                 }
                 c
             })
@@ -366,6 +373,7 @@ impl DataGrid {
             self.widths = self.auto_widths(&rows);
         }
         self.rows = rows;
+        self.generation += 1;
         self.unsorted = None;
         if self.client_sort {
             self.sort.clear();
@@ -406,6 +414,7 @@ impl DataGrid {
             if let Some(m) = cols.iter().find(|m| m.name == c.name) {
                 c.has_default = m.default.is_some() || m.generated;
                 c.auto_increment = m.auto_increment;
+                c.generated = m.generated;
                 c.nullable = m.nullable;
                 if c.fk.is_none() {
                     c.fk = m.fk.clone();
@@ -605,6 +614,9 @@ impl DataGrid {
     pub fn is_editable(&self) -> bool {
         self.editable
     }
+    pub fn is_loading(&self) -> bool {
+        self.loading
+    }
 
     /// The value shown in a cell (staged edits applied).
     pub fn value(&self, r: usize, c: usize) -> &Value {
@@ -650,6 +662,32 @@ impl DataGrid {
         self.inserted.clear();
         self.deleted.clear();
         self.editor = None;
+        self.clamp_selection();
+        self.refresh_stats(cx);
+        self.edits_changed(cx);
+        cx.notify();
+    }
+
+    /// The staged changes were saved: shows them as the rows until the reload brings the real ones.
+    pub fn accept_changes(&mut self, cx: &mut Context<Self>) {
+        for ((r, c), v) in self.edits.drain() {
+            if let Some(slot) = self.rows.get_mut(r).and_then(|row| row.get_mut(c)) {
+                *slot = v;
+            }
+        }
+        let deleted = std::mem::take(&mut self.deleted);
+        let mut ix = 0;
+        self.rows.retain(|_| {
+            ix += 1;
+            !deleted.contains(&(ix - 1))
+        });
+        self.rows.append(&mut self.inserted);
+        self.generation += 1;
+        self.undo.clear();
+        self.redo.clear();
+        self.editor = None;
+        // new rows don't have their keys yet: nothing to edit before the reload
+        self.editable = false;
         self.clamp_selection();
         self.refresh_stats(cx);
         self.edits_changed(cx);
@@ -702,8 +740,13 @@ impl DataGrid {
         }
     }
 
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     fn guard_edit(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.editable {
+        // while loading the rows are about to be replaced, and edits with them
+        if !self.editable || self.loading {
             cx.emit(GridEvent::EditBlocked);
             return false;
         }
@@ -792,6 +835,15 @@ impl DataGrid {
         cx.notify();
     }
 
+    /// Applies the value dialog, unless the rows were replaced while it was open.
+    fn apply_value(&mut self, generation: u64, cell: (usize, usize), v: Value, window: &mut Window, cx: &mut Context<Self>) {
+        if generation != self.generation || self.loading {
+            window.push_notification("The rows were reloaded while this was open, so nothing was changed.", cx);
+            return;
+        }
+        self.set_cells(vec![(cell, v)], cx);
+    }
+
     /// Sets every selected cell to `v` (NULL / DEFAULT / a typed value).
     pub fn set_selected(&mut self, v: Value, cx: &mut Context<Self>) {
         let cells: Vec<_> = self.selected_cells().into_iter().map(|rc| (rc, v.clone())).collect();
@@ -813,30 +865,67 @@ impl DataGrid {
         Some(r)
     }
 
-    /// Duplicates the selected rows as new rows (auto-increment keys reset to DEFAULT).
-    pub fn duplicate_selected_rows(&mut self, cx: &mut Context<Self>) {
+    /// Duplicates the selected rows as new rows (keys the database hands out and computed columns
+    /// reset to DEFAULT). Values that were cut for the grid are loaded in full first.
+    pub fn duplicate_selected_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_edit(cx) {
             return;
         }
-        let rows = self.selected_rows();
-        if !rows.is_empty() {
-            self.push_undo();
-        }
-        for r in &rows {
-            let mut vals = self.row_values(*r);
+        let mut copies: Vec<Vec<Value>> = Vec::new();
+        let mut cut = Vec::new();
+        for r in self.selected_rows() {
+            let mut vals = self.row_values(r);
             for (c, col) in self.columns.iter().enumerate() {
-                if col.auto_increment || (col.pk && col.has_default) {
+                if col.auto_increment || col.generated || (col.pk && col.has_default) {
                     vals[c] = Value::Default;
+                } else if matches!(vals[c], Value::LongText { .. } | Value::Binary { truncated: true, .. }) {
+                    let Some(req) = self.cell_request(r, c) else { continue };
+                    cut.push((copies.len(), c, req));
                 }
             }
-            self.inserted.push(vals);
+            copies.push(vals);
         }
-        if !rows.is_empty() {
-            let last = self.row_count() - 1;
-            self.select_cell(last, 0, false, cx);
-            self.edits_changed(cx);
+        if cut.is_empty() {
+            self.insert_copies(copies, cx);
+            return;
         }
+        let generation = self.generation;
+        let task = state::call(cx, move |core| cut.into_iter().map(|(i, c, req)| core.cell_value(&req).map(|v| (i, c, v))).collect::<dbviewer_core::Result<Vec<_>>>());
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            this.update_in(cx, |this, window, cx| match res {
+                Ok(_) if this.generation != generation => {}
+                Ok(values) => {
+                    for (i, c, v) in values {
+                        copies[i][c] = v;
+                    }
+                    this.insert_copies(copies, cx);
+                }
+                Err(e) => window.push_notification(format!("Could not load the row to duplicate: {}", e.message), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn insert_copies(&mut self, copies: Vec<Vec<Value>>, cx: &mut Context<Self>) {
+        if copies.is_empty() || !self.guard_edit(cx) {
+            return;
+        }
+        self.push_undo();
+        self.inserted.extend(copies);
+        let last = self.row_count() - 1;
+        self.select_cell(last, 0, false, cx);
+        self.edits_changed(cx);
         cx.notify();
+    }
+
+    /// Loads the full stored value of a cell (`None`: a new row, or no key to find it by).
+    fn cell_request(&self, r: usize, c: usize) -> Option<dbviewer_core::CellRequest> {
+        let (src, row) = (self.source.clone()?, self.rows.get(r)?);
+        let pk: BTreeMap<String, Value> = self.pk_cols().into_iter().map(|i| (self.columns[i].name.clone(), row[i].clone())).collect();
+        let column = self.columns.get(c)?.name.clone();
+        (!pk.is_empty()).then(|| dbviewer_core::CellRequest { conn_id: src.conn_id, schema: src.schema, table: src.table, pk, column })
     }
 
     /// Toggles deletion of the selected rows (new rows are removed right away).
@@ -2001,6 +2090,17 @@ impl DataGrid {
         cx.notify();
     }
 
+    /// Tab in the inline editor: applies it and selects the next (previous) cell.
+    fn commit_and_step(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_edit(window, cx);
+        if let Some(cur) = self.cursor() {
+            let (r, c) = step_horiz(cur, self.row_count(), self.columns.len(), delta);
+            self.select_cell(r, c, false, cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.stop_propagation();
+    }
+
     /// Applies the inline editor's text to the edited cell (or all selected cells).
     pub fn commit_edit(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let Some(ed) = self.editor.take() else { return };
@@ -2082,6 +2182,11 @@ impl DataGrid {
         .detach();
     }
 
+    /// A pasted text as a value of column `c`; NULL is copied as the text it is shown as.
+    fn pasted(&self, c: usize, text: &str) -> Value {
+        if !text.is_empty() && text == self.null_text.as_ref() { Value::Null } else { parse_input(&self.columns[c], text) }
+    }
+
     pub fn paste(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.guard_edit(cx) {
             return;
@@ -2099,7 +2204,7 @@ impl DataGrid {
         self.undo_hold = true;
         if grid.len() == 1 && grid[0].len() == 1 && self.selected_cells().len() > 1 {
             for (r, c) in self.selected_cells() {
-                cells.push(((r, c), parse_input(&self.columns[c], &grid[0][0])));
+                cells.push(((r, c), self.pasted(c, &grid[0][0])));
             }
         } else {
             let needed = r0 + grid.len();
@@ -2112,8 +2217,7 @@ impl DataGrid {
                     if c >= nc {
                         break;
                     }
-                    let v = if s == self.null_text.as_ref() && !s.is_empty() { Value::Null } else { parse_input(&self.columns[c], s) };
-                    cells.push(((r0 + i, c), v));
+                    cells.push(((r0 + i, c), self.pasted(c, s)));
                 }
             }
             let r1 = r0 + grid.len() - 1;
@@ -2213,6 +2317,7 @@ impl DataGrid {
         let is_json = col.kind == ValueKind::Json || looks_like_json(&value);
         let text = value_full_text(&value, is_json);
         let truncated = matches!(value, Value::LongText { .. } | Value::Binary { truncated: true, .. });
+        let minified = is_json && !truncated && value.as_display().is_some_and(|raw| minify_json(&raw).as_deref() == Some(raw.as_str()));
         // Short values get a short editor; long or truncated ones the full height.
         let est_lines: usize = text.lines().map(|l| l.chars().count() / 80 + 1).sum::<usize>().max(1);
         let editor_h = if truncated { px(380.) } else { px((est_lines as f32 * 20. + 28.).clamp(110., 380.)) };
@@ -2230,39 +2335,27 @@ impl DataGrid {
         let baseline: Rc<std::cell::RefCell<Option<String>>> =
             Rc::new(std::cell::RefCell::new((!truncated).then(|| text.clone())));
         // Load the full value of truncated cells.
-        if truncated && r < self.rows.len() {
-            if let Some(src) = self.source.clone() {
-                let pk: BTreeMap<String, Value> = self
-                    .columns
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, c)| c.pk)
-                    .map(|(i, c)| (c.name.clone(), self.rows[r][i].clone()))
-                    .collect();
-                if !pk.is_empty() {
-                    let req = dbviewer_core::CellRequest { conn_id: src.conn_id, schema: src.schema, table: src.table, pk, column: col.name.clone() };
-                    let task = state::run(cx, move |core| core.cell_value(&req));
-                    let editor = editor.clone();
-                    let baseline = baseline.clone();
-                    let preview = text.clone();
-                    cx.spawn_in(window, async move |_, cx| {
-                        if let Ok(v) = task.await {
-                            let full = value_full_text(&v, is_json);
-                            cx.update(|window, cx| {
-                                editor.update(cx, |e, cx| {
-                                    // don't clobber what the user typed while the value loaded
-                                    if e.value().as_ref() == preview.as_str() {
-                                        e.set_value(full.clone(), window, cx);
-                                        *baseline.borrow_mut() = Some(full);
-                                    }
-                                })
-                            })
-                            .ok();
-                        }
+        if let Some(req) = self.cell_request(r, c).filter(|_| truncated) {
+            let task = state::run(cx, move |core| core.cell_value(&req));
+            let editor = editor.clone();
+            let baseline = baseline.clone();
+            let preview = text.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                if let Ok(v) = task.await {
+                    let full = value_full_text(&v, is_json);
+                    cx.update(|window, cx| {
+                        editor.update(cx, |e, cx| {
+                            // don't clobber what the user typed while the value loaded
+                            if e.value().as_ref() == preview.as_str() {
+                                e.set_value(full.clone(), window, cx);
+                                *baseline.borrow_mut() = Some(full);
+                            }
+                        })
                     })
-                    .detach();
+                    .ok();
                 }
-            }
+            })
+            .detach();
         }
         let weak = cx.entity().downgrade();
         let editable = editable && self.editable && !matches!(value, Value::Binary { .. });
@@ -2273,6 +2366,7 @@ impl DataGrid {
             v => format!("{} chars", v.as_display().map(|s| s.chars().count()).unwrap_or(0)).into(),
         };
         let nullable = col.nullable;
+        let generation = self.generation;
         let focus_ed = editor.clone();
         window.open_dialog(cx, move |dialog, _window, cx| {
             let editor = editor.clone();
@@ -2310,7 +2404,7 @@ impl DataGrid {
                 if nullable {
                     let weak = weak.clone();
                     footer = footer.child(gpui_component::button::Button::new("set-null").label("Set NULL").on_click(move |_, window, cx| {
-                        weak.update(cx, |g, cx| g.set_cells(vec![((r, c), Value::Null)], cx)).ok();
+                        weak.update(cx, |g, cx| g.apply_value(generation, (r, c), Value::Null, window, cx)).ok();
                         window.close_dialog(cx);
                     }));
                 }
@@ -2333,9 +2427,11 @@ impl DataGrid {
                                 }
                                 Some(_) => {}
                             }
+                            // a value stored on one line goes back on one line
+                            let text = if minified { minify_json(&text).unwrap_or(text) } else { text };
                             weak.update(cx, |g, cx| {
-                                let v = parse_input(&g.columns[c], &text);
-                                g.set_cells(vec![((r, c), v)], cx)
+                                let v = g.columns.get(c).map(|col| parse_input(col, &text)).unwrap_or_default();
+                                g.apply_value(generation, (r, c), v, window, cx)
                             })
                             .ok();
                             window.close_dialog(cx);
@@ -2351,8 +2447,9 @@ impl DataGrid {
             d = d.footer(footer);
             d
         });
-        // Focus the editor so Escape reaches the dialog instead of the grid behind it.
-        focus_ed.update(cx, |e, cx| e.focus(window, cx));
+        // Focus the editor so the keyboard is the dialog's, not the grid's behind it. After this
+        // event: the grid takes the focus on the mouse down of a double-click.
+        cx.defer_in(window, move |_, window, cx| focus_ed.update(cx, |e, cx| e.focus(window, cx)));
     }
 
     // ---- context menu --------------------------------------------------------------------
@@ -2820,24 +2917,14 @@ impl Render for DataGrid {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
                 .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
-                    let k = &ev.keystroke;
-                    match k.key.as_str() {
-                        "escape" => {
-                            this.cancel_edit(window, cx);
-                            cx.stop_propagation();
-                        }
-                        "tab" => {
-                            this.commit_edit(window, cx);
-                            if let Some(cur) = this.cursor() {
-                                let (r, c) = step_horiz(cur, this.row_count(), this.columns.len(), if k.modifiers.shift { -1 } else { 1 });
-                                this.select_cell(r, c, false, cx);
-                            }
-                            window.focus(&this.focus, cx);
-                            cx.stop_propagation();
-                        }
-                        _ => {}
+                    if ev.keystroke.key == "escape" {
+                        this.cancel_edit(window, cx);
+                        cx.stop_propagation();
                     }
                 }))
+                // Tab is bound to these in an input, and bindings go before key handlers
+                .capture_action(cx.listener(|this, _: &IndentInline, window, cx| this.commit_and_step(1, window, cx)))
+                .capture_action(cx.listener(|this, _: &OutdentInline, window, cx| this.commit_and_step(-1, window, cx)))
                 .child(
                     Input::new(&ed.input)
                         .xsmall()
@@ -3047,7 +3134,7 @@ fn build_grid_menu(info: MenuInfo, weak: WeakEntity<DataGrid>, menu: PopupMenu, 
             .separator()
             .item(
                 PopupMenuItem::new(if n > 1 { format!("Duplicate {n} rows") } else { "Duplicate row".into() })
-                    .on_click(grid_click(&weak, |g, _, cx| g.duplicate_selected_rows(cx))),
+                    .on_click(grid_click(&weak, |g, w, cx| g.duplicate_selected_rows(w, cx))),
             )
             .item(
                 PopupMenuItem::new(if info.all_deleted {
@@ -3173,7 +3260,7 @@ fn compare_values(a: &Value, b: &Value, numeric: bool) -> std::cmp::Ordering {
     s(a).cmp(&s(b))
 }
 
-fn truncate_chars(s: &str, max: usize) -> String {
+pub fn truncate_chars(s: &str, max: usize) -> String {
     let mut it = s.char_indices();
     match it.nth(max) {
         None => s.to_string(),
@@ -3202,11 +3289,71 @@ fn value_full_text(v: &Value, json: bool) -> String {
         other => other.as_display().unwrap_or_default(),
     };
     if json {
-        if let Ok(j) = serde_json::from_str::<serde_json::Value>(&s) {
-            return serde_json::to_string_pretty(&j).unwrap_or(s);
-        }
+        return reformat_json(&s, true).unwrap_or(s);
     }
     s
+}
+
+/// `json` without whitespace between its tokens (`None` = not JSON).
+fn minify_json(json: &str) -> Option<String> {
+    reformat_json(json, false)
+}
+
+/// Changes only the whitespace between the tokens: parsing and printing would round numbers and
+/// drop repeated keys, and what the value dialog shows is what it saves.
+fn reformat_json(json: &str, pretty: bool) -> Option<String> {
+    serde_json::from_str::<serde::de::IgnoredAny>(json).ok()?;
+    let mut out = String::with_capacity(json.len() * 2);
+    let mut depth = 0usize;
+    let newline = |out: &mut String, depth: usize| {
+        if pretty {
+            out.push('\n');
+            out.extend(std::iter::repeat_n("  ", depth));
+        }
+    };
+    let mut chars = json.chars().peekable();
+    let mut in_string = false;
+    while let Some(c) = chars.next() {
+        if in_string {
+            out.push(c);
+            match c {
+                '\\' => out.extend(chars.next()),
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            c if c.is_ascii_whitespace() => {}
+            '{' | '[' => {
+                out.push(c);
+                while chars.next_if(|c| c.is_ascii_whitespace()).is_some() {}
+                match chars.next_if(|c| matches!(c, '}' | ']')) {
+                    Some(close) => out.push(close),
+                    None => {
+                        depth += 1;
+                        newline(&mut out, depth);
+                    }
+                }
+            }
+            '}' | ']' => {
+                depth = depth.saturating_sub(1);
+                newline(&mut out, depth);
+                out.push(c);
+            }
+            ',' => {
+                out.push(c);
+                newline(&mut out, depth);
+            }
+            ':' => out.push_str(if pretty { ": " } else { ":" }),
+            '"' => {
+                in_string = true;
+                out.push(c);
+            }
+            c => out.push(c),
+        }
+    }
+    Some(out)
 }
 
 /// Converts typed text to a value for the column kind.
@@ -3233,6 +3380,19 @@ fn empty_or_text(col: &GridColumn, text: &str) -> Value {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn json_keeps_its_tokens() {
+        let raw = r#"{"a":10.50,"a":12345678901234567890123,"s":"{ \"x\": [1, 2] }\\","e":[],"o":{},"l":[1,{"b":null}]}"#;
+        let pretty = reformat_json(raw, true).unwrap();
+        assert_eq!(
+            pretty,
+            "{\n  \"a\": 10.50,\n  \"a\": 12345678901234567890123,\n  \"s\": \"{ \\\"x\\\": [1, 2] }\\\\\",\n  \"e\": [],\n  \"o\": {},\n  \"l\": [\n    1,\n    {\n      \"b\": null\n    }\n  ]\n}"
+        );
+        assert_eq!(minify_json(&pretty).as_deref(), Some(raw));
+        assert_eq!(reformat_json("[ ]", true).as_deref(), Some("[]"));
+        assert_eq!(minify_json("{oops"), None);
+    }
 
     #[test]
     fn truncation() {

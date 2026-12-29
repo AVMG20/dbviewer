@@ -99,11 +99,15 @@ struct FilterPopover {
 struct RecordField {
     col: usize,
     input: Entity<InputState>,
+    /// The text the field was filled with: another one was typed.
+    shown: String,
     _sub: Subscription,
 }
 
 struct RecordPanel {
     row: Option<usize>,
+    /// `DataGrid::generation` the row belongs to.
+    generation: u64,
     json: bool,
     fields: Vec<RecordField>,
     json_view: Entity<EditorState>,
@@ -116,6 +120,8 @@ pub struct TableView {
     read_only: bool,
     color: ConnColor,
     has_pk: bool,
+    /// The loaded rows can be found again to change them.
+    editable_rows: bool,
     ready: bool,
     grid: Entity<DataGrid>,
     sql_ctx: SharedSqlContext,
@@ -193,6 +199,17 @@ impl TableView {
         let order_input = data_sql::line_editor("column DESC", &sql_ctx, window, cx);
         let subs = vec![
             cx.subscribe_in(&grid, window, Self::on_grid_event),
+            // the connection was edited while this tab is open
+            cx.observe(&crate::shell_workspace::ws(cx), |this, _, cx| {
+                let Some(cfg) = crate::shell_workspace::connection(cx, &this.table.conn_id) else { return };
+                this.color = cfg.color;
+                if this.read_only != cfg.read_only {
+                    this.read_only = cfg.read_only;
+                    let editable = this.editable();
+                    this.grid.update(cx, |g, cx| g.set_editable(editable, cx));
+                    cx.notify();
+                }
+            }),
             cx.subscribe_in(&where_input, window, |this, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::PressEnter { .. } => this.submit_where(window, cx),
                 InputEvent::Change => this.update_prose(cx),
@@ -212,6 +229,7 @@ impl TableView {
             read_only: false,
             color: ConnColor::None,
             has_pk: false,
+            editable_rows: false,
             ready: false,
             grid,
             sql_ctx,
@@ -256,6 +274,10 @@ impl TableView {
         });
         this.init_table(window, cx);
         this
+    }
+
+    fn editable(&self) -> bool {
+        self.editable_rows && !self.read_only
     }
 
     fn filter_key(t: &TableRef) -> String {
@@ -317,6 +339,7 @@ impl TableView {
                             fk: c.fk.clone(),
                             has_default: c.default.is_some() || c.generated,
                             auto_increment: c.auto_increment,
+                            generated: c.generated,
                         })
                         .collect();
                     this.grid.update(cx, |g, cx| g.set_data(gcols, Vec::new(), false, cx));
@@ -411,11 +434,20 @@ impl TableView {
         self.popover = None;
         self.offset = 0;
         self.exact_total = None;
+        // its answer is for what the tab showed
+        self.cancel_ai(cx);
         if state.table != self.table {
+            // the old rows must not be saved to the new table, also when it fails to load
+            self.grid.update(cx, |g, cx| {
+                g.set_editable(false, cx);
+                g.set_source(None, self.driver);
+                g.set_data(Vec::new(), Vec::new(), false, cx);
+            });
             self.table = state.table.clone();
             self.pending_where = None;
             self.result = None;
             self.has_pk = false;
+            self.editable_rows = false;
             // Re-init metadata for the new table, then apply the filters of the history entry.
             self.pending_nav = Some(state.filters.clone());
             self.init_table(window, cx);
@@ -485,8 +517,20 @@ impl TableView {
         }
     }
 
-    pub fn reload(&mut self, cx: &mut Context<Self>) {
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_open_fields(window, cx);
+        if self.grid.read(cx).has_changes() {
+            window.push_notification("Save or discard your changes before refreshing", cx);
+            return;
+        }
+        self.exact_total = None;
         self.load(true, cx);
+    }
+
+    /// Applies what is being typed in the grid or the record panel.
+    fn commit_open_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.grid.update(cx, |g, cx| g.commit_edit(window, cx));
+        self.commit_record(cx);
     }
 
     fn load(&mut self, keep_view: bool, cx: &mut Context<Self>) {
@@ -522,10 +566,12 @@ impl TableView {
             let res = task.await;
             this.update(cx, |this, cx| {
                 this.loading = false;
+                crate::shell_workspace::refresh_status(&this.table.conn_id, cx);
                 this.grid.update(cx, |g, cx| g.set_loading(false, cx));
                 match res {
                     Ok(r) => {
-                        let editable = !this.read_only && (r.source.is_some() || this.has_pk);
+                        this.editable_rows = r.source.is_some() || this.has_pk;
+                        let editable = this.editable();
                         let cols = this.pending_cols.take();
                         let offset = this.offset;
                         let filtered: BTreeSet<String> = this.applied.filters.iter().map(|f| f.column.clone()).collect();
@@ -553,6 +599,8 @@ impl TableView {
                             this.exact_total = Some(r.total);
                         }
                         this.result = Some(r);
+                        // new rows: nothing is staged on them
+                        this.dirty = this.grid.read(cx).has_changes();
                     }
                     Err(e) => {
                         this.error = Some(e.message.clone());
@@ -863,6 +911,9 @@ impl TableView {
                 }
             }
             GridEvent::FilterColumn { col, bounds } => self.open_filter_popover(*col, *bounds, window, cx),
+            GridEvent::FilterByValue { value: Value::LongText { .. } | Value::Binary { truncated: true, .. }, .. } => {
+                window.push_notification("This value is too long to filter by", cx);
+            }
             GridEvent::FilterByValue { col, value, exclude } => {
                 let Some(name) = self.grid.read(cx).columns().get(*col).map(|c| c.name.clone()) else { return };
                 let f = match value {
@@ -889,6 +940,8 @@ impl TableView {
             GridEvent::EditBlocked => {
                 let msg = if self.read_only {
                     "This connection is read-only"
+                } else if self.loading {
+                    "The rows are still loading"
                 } else if !self.has_pk {
                     "This table has no primary key, so rows cannot be edited"
                 } else {
@@ -939,7 +992,7 @@ impl TableView {
     // ---- edits ---------------------------------------------------------------------------
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.grid.update(cx, |g, cx| g.commit_edit(window, cx));
+        self.commit_open_fields(window, cx);
         if !self.grid.read(cx).has_changes() {
             return;
         }
@@ -959,7 +1012,10 @@ impl TableView {
             )),
             cx,
         );
+        // done, whether or not the reload works: saving again must not insert the rows twice
+        self.grid.update(cx, |g, cx| g.accept_changes(cx));
         self.dirty = false;
+        self.exact_total = None;
         self.load(true, cx);
     }
 
@@ -1006,10 +1062,11 @@ impl TableView {
 
     fn toggle_record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.record.is_some() {
+            self.commit_record(cx);
             self.record = None;
         } else {
             let json_view = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(false).folding(false).soft_wrap(true).searchable(false));
-            self.record = Some(RecordPanel { row: None, json: false, fields: Vec::new(), json_view });
+            self.record = Some(RecordPanel { row: None, generation: 0, json: false, fields: Vec::new(), json_view });
             self.refresh_record_in(window, cx);
         }
         cx.notify();
@@ -1022,20 +1079,46 @@ impl TableView {
         }
     }
 
-    fn refresh_record_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.record_stale = false;
+    /// Stages what was typed in the record panel, on the row the panel shows.
+    fn commit_record(&mut self, cx: &mut Context<Self>) {
         let Some(panel) = self.record.as_mut() else { return };
         let grid = self.grid.read(cx);
-        let row = grid.cursor().map(|(r, _)| r);
-        let editable = grid.is_editable();
-        let null = crate::grid::null_text(cx);
-        if row.is_none() {
+        let Some(r) = panel.row.filter(|_| panel.generation == grid.generation() && grid.is_editable() && !grid.is_loading()) else { return };
+        let mut cells = Vec::new();
+        for f in &mut panel.fields {
+            let text = f.input.read(cx).value().to_string();
+            if text == f.shown {
+                continue;
+            }
+            if let Some(col) = grid.columns().get(f.col) {
+                cells.push(((r, f.col), crate::grid::parse_input(col, &text)));
+            }
+            f.shown = text;
+        }
+        if !cells.is_empty() {
+            self.grid.update(cx, |g, cx| g.set_cells(cells, cx));
+        }
+    }
+
+    fn refresh_record_in(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_stale = false;
+        let grid = self.grid.read(cx);
+        let (row, ncols, generation) = (grid.cursor().map(|(r, _)| r), grid.columns().len(), grid.generation());
+        let Some(panel) = &self.record else { return };
+        let same_row = panel.row.is_some() && panel.row == row && panel.generation == generation && panel.fields.len() == ncols;
+        if !same_row {
+            // the field you were typing in does not lose its text to a click on another row
+            self.commit_record(cx);
+        }
+        let grid = self.grid.read(cx);
+        let Some(panel) = self.record.as_mut() else { return };
+        let Some(r) = row else {
             panel.row = None;
             panel.fields.clear();
             return;
-        }
-        let r = row.unwrap_or(0);
-        let ncols = grid.columns().len();
+        };
+        let editable = grid.is_editable();
+        let null = crate::grid::null_text(cx);
         let values: Vec<Value> = (0..ncols).map(|c| grid.value(r, c).clone()).collect();
         let names: Vec<String> = grid.columns().iter().map(|c| c.name.clone()).collect();
         // JSON view.
@@ -1045,57 +1128,59 @@ impl TableView {
         }
         let json = serde_json::to_string_pretty(&serde_json::Value::Object(obj)).unwrap_or_default();
         panel.json_view.update(cx, |e, cx| e.set_value(json, window, cx));
-        let rebuild = panel.row != Some(r) || panel.fields.len() != ncols;
-        panel.row = Some(r);
-        if rebuild {
-            let grid_entity = self.grid.clone();
-            panel.fields = values
-                .iter()
-                .enumerate()
-                .map(|(c, v)| {
-                    let text = match v {
-                        Value::Null | Value::Default => String::new(),
-                        v => crate::grid::display_text(v, ""),
-                    };
-                    let ph: SharedString = match v {
-                        Value::Null => null.clone().into(),
-                        Value::Default => "DEFAULT".into(),
-                        _ => "".into(),
-                    };
-                    // the field shows display text (newlines as ⏎, long values cut): editing that
-                    // would write it back, so such values are read-only here (edit them in the grid)
-                    let lossless = match v {
-                        Value::LongText { .. } | Value::Binary { .. } => false,
-                        Value::Text { v } => text == *v,
-                        _ => true,
-                    };
-                    let input = cx.new(|cx| InputState::new(window, cx).default_value(text).placeholder(ph));
-                    input.update(cx, |s, cx| s.set_readonly(!editable || !lossless, cx));
-                    let grid_entity = grid_entity.clone();
-                    let sub = cx.subscribe_in(&input, window, move |this, input, ev: &InputEvent, _window, cx| {
-                        if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
-                            let text = input.read(cx).value().to_string();
-                            let Some(r) = this.record.as_ref().and_then(|p| p.row) else { return };
-                            grid_entity.update(cx, |g, cx| {
-                                if !g.is_editable() {
-                                    return;
-                                }
-                                let cur = g.value(r, c).clone();
-                                let same = match &cur {
-                                    Value::Null | Value::Default => text.is_empty(),
-                                    v => crate::grid::display_text(v, "") == text,
-                                };
-                                if let Some(col) = g.columns().get(c).filter(|_| !same) {
-                                    let v = crate::grid::parse_input(col, &text);
-                                    g.set_cells(vec![((r, c), v)], cx);
-                                }
-                            });
-                        }
-                    });
-                    RecordField { col: c, input, _sub: sub }
-                })
-                .collect();
+        (panel.row, panel.generation) = (Some(r), generation);
+        let shown = |v: &Value| {
+            let text = match v {
+                Value::Null | Value::Default => String::new(),
+                v => crate::grid::display_text(v, ""),
+            };
+            let placeholder: SharedString = match v {
+                Value::Null => null.clone().into(),
+                Value::Default => "DEFAULT".into(),
+                _ => "".into(),
+            };
+            // the field shows display text (newlines as ⏎, long values cut): editing that
+            // would write it back, so such values are read-only here (edit them in the grid)
+            let lossless = match v {
+                Value::LongText { .. } | Value::Binary { .. } => false,
+                Value::Text { v } => text == *v,
+                _ => true,
+            };
+            (text, placeholder, !editable || !lossless)
+        };
+        if same_row {
+            for (f, v) in panel.fields.iter_mut().zip(&values) {
+                let (text, placeholder, readonly) = shown(v);
+                let typed = f.input.read(cx).value();
+                if typed.as_ref() != text {
+                    if typed.as_ref() != f.shown {
+                        continue; // being edited
+                    }
+                    f.input.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+                }
+                f.input.update(cx, |s, cx| {
+                    s.set_placeholder(placeholder, window, cx);
+                    s.set_readonly(readonly, cx);
+                });
+                f.shown = text;
+            }
+            return;
         }
+        panel.fields = values
+            .iter()
+            .enumerate()
+            .map(|(col, v)| {
+                let (text, placeholder, readonly) = shown(v);
+                let input = cx.new(|cx| InputState::new(window, cx).default_value(text.clone()).placeholder(placeholder));
+                input.update(cx, |s, cx| s.set_readonly(readonly, cx));
+                let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, _window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                        this.commit_record(cx);
+                    }
+                });
+                RecordField { col, input, shown: text, _sub: sub }
+            })
+            .collect();
     }
 
     // ---- rendering -----------------------------------------------------------------------
@@ -1179,7 +1264,7 @@ impl TableView {
             .child(
                 data_ui::icon_button("refresh", DIcon::Refresh, "Refresh (⌘R)")
                     .loading(self.loading && self.result.is_some())
-                    .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.reload(window, cx))),
             )
             .child(
                 data_ui::icon_button("nav-back", DIcon::ArrowLeft, "Back (⌘[)")
@@ -1259,7 +1344,12 @@ impl TableView {
         )
     }
 
-    fn render_bottom(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    fn new_console(&mut self, cx: &mut Context<Self>) {
+        let sql = format!("SELECT * FROM {} LIMIT 100", sqltext::quote_ident(self.driver, &self.table.table));
+        cx.emit(ViewEvent::OpenConsole { conn_id: self.table.conn_id.clone(), schema: self.table.schema.clone(), sql: Some(sql) })
+    }
+
+    fn render_bottom(&mut self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme();
         let (upd, ins, del) = self.grid.read(cx).change_counts();
         let editable = self.grid.read(cx).is_editable();
@@ -1308,7 +1398,7 @@ impl TableView {
                 )
                 .child(
                     data_ui::icon_button("dup-row", DIcon::Copy, "Duplicate selected rows")
-                        .on_click(cx.listener(|this, _, _, cx| this.grid.update(cx, |g, cx| g.duplicate_selected_rows(cx)))),
+                        .on_click(cx.listener(|this, _, window, cx| this.grid.update(cx, |g, cx| g.duplicate_selected_rows(window, cx)))),
                 )
                 .child(
                     data_ui::icon_button("del-row", DIcon::Trash, "Delete selected rows (⌘⌫)")
@@ -1342,6 +1432,9 @@ impl TableView {
         let sizes = [100u32, 250, 500, 1000, 5000];
         let cur_size = self.page_size;
         let record_open = self.record.is_some();
+        // no room for the tools: they go into a menu, and what can't be used with staged edits goes
+        let narrow = crate::layout::narrower_than(if dirty { 860. } else { 640. }, window, cx);
+        let tight = narrow && dirty;
         h_flex()
             .h(u(38.))
             .flex_none()
@@ -1378,7 +1471,7 @@ impl TableView {
                             .disabled(!has_more || dirty)
                             .on_click(cx.listener(move |this, _, _, cx| this.set_page(offset + page, cx))),
                     )
-                    .when(self.exact_total.is_none(), |el| {
+                    .when(self.exact_total.is_none() && !tight, |el| {
                         el.child(
                             Button::new("count")
                                 .small()
@@ -1389,53 +1482,77 @@ impl TableView {
                                 .on_click(cx.listener(|this, _, _, cx| this.count_rows(cx))),
                         )
                     })
-                    .child(
-                        Button::new("page-size")
-                            .small()
-                            .ghost()
-                            .label(format!("{cur_size} / page"))
-                            .dropdown_menu({
-                                let weak = cx.entity().downgrade();
-                                move |menu, _, _| {
-                                    let mut menu = menu;
-                                    for s in sizes {
-                                        let weak = weak.clone();
-                                        menu = menu.item(PopupMenuItem::new(format!("{s} rows")).checked(s == cur_size).on_click(move |_, _, cx| {
-                                            weak.update(cx, |this, cx| {
-                                                this.page_size = s;
-                                                this.set_page(0, cx);
-                                            })
-                                            .ok();
-                                        }));
+                    .when(!tight, |el| {
+                        el.child(
+                            Button::new("page-size")
+                                .small()
+                                .ghost()
+                                .label(format!("{cur_size} / page"))
+                                .dropdown_menu({
+                                    let weak = cx.entity().downgrade();
+                                    move |menu, _, _| {
+                                        let mut menu = menu;
+                                        for s in sizes {
+                                            let weak = weak.clone();
+                                            menu = menu.item(PopupMenuItem::new(format!("{s} rows")).checked(s == cur_size).on_click(move |_, _, cx| {
+                                                weak.update(cx, |this, cx| {
+                                                    if this.dirty {
+                                                        return;
+                                                    }
+                                                    this.page_size = s;
+                                                    this.set_page(0, cx);
+                                                })
+                                                .ok();
+                                            }));
+                                        }
+                                        menu
                                     }
-                                    menu
-                                }
-                            }),
-                    )
-                    .child(data_ui::vsep(cx))
-                    .child(data_ui::icon_button("export", DIcon::Download, "Export… (⇧⌘E)").on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
-                    .child(
-                        data_ui::icon_button("find-db", DIcon::Search, "Find in database (⇧⌘F)")
-                            .on_click(cx.listener(|this, _, window, cx| this.find_in_database(window, cx))),
-                    )
-                    .child(
-                        data_ui::icon_button("structure", DIcon::ListTree, "Structure")
-                            .on_click(cx.listener(|this, _, _, cx| cx.emit(ViewEvent::OpenStructure(this.table.clone())))),
-                    )
-                    .child(
-                        data_ui::icon_button("console", DIcon::Terminal, "New console")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let sql = format!("SELECT * FROM {} LIMIT 100", sqltext::quote_ident(this.driver, &this.table.table));
-                                cx.emit(ViewEvent::OpenConsole { conn_id: this.table.conn_id.clone(), schema: this.table.schema.clone(), sql: Some(sql) })
-                            })),
-                    )
-                    .child(
-                        data_ui::icon_button("record", DIcon::PanelRight, "Record panel (⌘I)")
-                            .toggled(record_open)
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_record(window, cx))),
-                    ),
+                                }),
+                        )
+                    })
+                    .when(!narrow, |el| {
+                        el.child(data_ui::vsep(cx))
+                        .child(data_ui::icon_button("export", DIcon::Download, "Export… (⇧⌘E)").on_click(cx.listener(|this, _, window, cx| this.export(window, cx))))
+                        .child(
+                            data_ui::icon_button("find-db", DIcon::Search, "Find in database (⇧⌘F)")
+                                .on_click(cx.listener(|this, _, window, cx| this.find_in_database(window, cx))),
+                        )
+                        .child(
+                            data_ui::icon_button("structure", DIcon::ListTree, "Structure")
+                                .on_click(cx.listener(|this, _, _, cx| cx.emit(ViewEvent::OpenStructure(this.table.clone())))),
+                        )
+                        .child(
+                            data_ui::icon_button("console", DIcon::Terminal, "New console")
+                                .on_click(cx.listener(|this, _, _, cx| this.new_console(cx))),
+                        )
+                        .child(
+                            data_ui::icon_button("record", DIcon::PanelRight, "Record panel (⌘I)")
+                                .toggled(record_open)
+                                .on_click(cx.listener(|this, _, window, cx| this.toggle_record(window, cx))),
+                        )
+                    }),
             )
+            .when(narrow, |el| el.child(self.tools_menu(cx)))
             .into_any_element()
+    }
+
+    /// The tools at the end of the bottom bar as a menu, for narrow windows.
+    fn tools_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.entity().downgrade();
+        Button::new("tools").small().ghost().icon(Icon::new(gpui_component::IconName::Ellipsis)).tooltip("More").dropdown_menu(move |menu, _, _| {
+            let item = |label: &'static str, keys: &'static str, f: fn(&mut Self, &mut Window, &mut Context<Self>)| {
+                let weak = weak.clone();
+                crate::shell_menu::item(label).keys(keys).on_click(move |_, window, cx| {
+                    weak.update(cx, |this, cx| f(this, window, cx)).ok();
+                })
+            };
+            crate::shell_menu::menu(menu)
+                .item(item("Export…", "⇧⌘E", |this, window, cx| this.export(window, cx)))
+                .item(item("Find in database", "⇧⌘F", |this, window, cx| this.find_in_database(window, cx)))
+                .item(item("Structure", "", |this, _, cx| cx.emit(ViewEvent::OpenStructure(this.table.clone()))))
+                .item(item("New console", "", |this, _, cx| this.new_console(cx)))
+                .item(item("Record panel", "⌘I", |this, window, cx| this.toggle_record(window, cx)))
+        })
     }
 
     fn render_record(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -1709,7 +1826,7 @@ impl Render for TableView {
         let bg = theme.background;
         let toolbar = self.render_toolbar(cx);
         let chips = self.render_filter_chips(cx);
-        let bottom = self.render_bottom(cx);
+        let bottom = self.render_bottom(window, cx);
         let record = self.render_record(window, cx);
         let popover = self.render_popover(cx);
         let error = self.error.clone();
@@ -1719,7 +1836,7 @@ impl Render for TableView {
             .size_full()
             .bg(bg)
             .on_action(cx.listener(|this, _: &SaveChanges, window, cx| this.save(window, cx)))
-            .on_action(cx.listener(|this, _: &Refresh, _, cx| this.reload(cx)))
+            .on_action(cx.listener(|this, _: &Refresh, window, cx| this.reload(window, cx)))
             .on_action(cx.listener(|this, _: &FindInDatabase, window, cx| this.find_in_database(window, cx)))
             .on_action(cx.listener(|this, _: &NavBack, window, cx| this.nav_back(window, cx)))
             .on_action(cx.listener(|this, _: &NavForward, window, cx| this.nav_forward(window, cx)))

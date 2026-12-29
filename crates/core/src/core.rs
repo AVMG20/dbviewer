@@ -382,6 +382,10 @@ impl Core {
         let cfg = self.store.connection(id)?;
         let lock = self.conns.lock_for(id);
         let _g = lock.lock().unwrap();
+        // reconnected behind the scenes already: replacing the pool would end what runs on it
+        if let Some(p) = self.conns.get(id).filter(|p| password.is_none() && p.tunnel_alive() && p.get().map(|mut c| c.ping()).unwrap_or(false)) {
+            return Ok(p.status());
+        }
         self.connect_inner(cfg, password, generation)
     }
     pub fn disconnect(&self, id: &str) -> Result<()> {
@@ -646,6 +650,7 @@ impl Core {
             && !out[0].error.is_empty()
             && !out[0].error.starts_with("canceled")
             && crate::conn::is_conn_lost(&crate::Error::db(&out[0].error))
+            && !out[0].error.contains(query::LOST)
             && crate::sqltok::script_reads_only(p.driver, &req.sql);
         if lost {
             let p2 = self.recover(&req.conn_id, &p)?;

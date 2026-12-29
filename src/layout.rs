@@ -148,6 +148,12 @@ pub fn size_of(pane: Pane, window: &Window, cx: &App) -> Pixels {
     if saved.is_finite() && saved > 0. { px(saved).min(pane.max()).max(pane.min()) } else { pane.default_size(window) }
 }
 
+/// Whether the space right of the sidebar is narrower than `need` (in `theme::u` units).
+pub fn narrower_than(need: f32, window: &Window, cx: &App) -> bool {
+    let sidebar = if visible(Pane::Sidebar, cx) { size_of(Pane::Sidebar, window, cx) } else { px(0.) };
+    window.viewport_size().width - sidebar < crate::theme::u(need).to_pixels(window.rem_size())
+}
+
 pub fn visible(pane: Pane, cx: &App) -> bool {
     let l = get(cx);
     match pane {

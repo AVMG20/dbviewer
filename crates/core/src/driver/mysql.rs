@@ -488,6 +488,7 @@ WHERE k.table_schema = {expr} AND (k.constraint_name = 'PRIMARY' OR k.referenced
         if pk == 0 && keys.is_empty() && r[7].s() == "PRI" {
             pk = 1; // key_column_usage failed: column_key still marks the primary key
         }
+        // ("DEFAULT_GENERATED" in `extra` is an expression default, such a column can be written)
         out.entry(table).or_default().push(Column {
             name,
             ordinal: r[2].i() as i32,
@@ -499,7 +500,7 @@ WHERE k.table_schema = {expr} AND (k.constraint_name = 'PRIMARY' OR k.referenced
             pk: pk > 0,
             pk_ordinal: pk,
             auto_increment: extra.contains("auto_increment"),
-            generated: !r[10].s().is_empty() || extra.contains("GENERATED"),
+            generated: !r[10].s().is_empty() || extra.contains(" GENERATED"),
             comment: r[9].s(),
             fk: None,
         });

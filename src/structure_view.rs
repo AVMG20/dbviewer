@@ -61,6 +61,9 @@ impl Focusable for StructureView {
     }
 }
 
+/// The fixed columns of the widest list and some room for the comment; narrower windows scroll.
+const TABLE_W: f32 = 1060.;
+
 impl StructureView {
     pub fn new(table: TableRef, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let ddl = cx.new(|cx| EditorState::new(window, cx).language("sql").line_number(true).folding(true).soft_wrap(false));
@@ -258,7 +261,19 @@ impl StructureView {
                                                 cx.emit(ViewEvent::SchemaChanged { conn_id: this.table.conn_id.clone(), schema: this.table.schema.clone() });
                                                 window.push_notification(gpui_component::notification::Notification::success("Structure updated"), cx);
                                             }
-                                            Ok(r) => this.error = Some(r.error),
+                                            Ok(r) => {
+                                                if r.executed > 0 {
+                                                    // MySQL keeps the steps before the failed one
+                                                    this.change.skip(r.executed);
+                                                    this.staged(cx);
+                                                    this.load(window, cx);
+                                                    cx.emit(ViewEvent::SchemaChanged { conn_id: this.table.conn_id.clone(), schema: this.table.schema.clone() });
+                                                    // the reload would clear `error`
+                                                    window.push_notification(gpui_component::notification::Notification::error(r.error).autohide(false), cx);
+                                                } else {
+                                                    this.error = Some(r.error);
+                                                }
+                                            }
                                             Err(e) => this.error = Some(e.message),
                                         })
                                         .ok();
@@ -323,7 +338,7 @@ impl StructureView {
         let mono = theme.mono_font_family.clone();
         let editable = !self.read_only && st.table.kind == TableKind::Table;
         let cols = [("#", u(40.)), ("Name", u(220.)), ("Type", u(200.)), ("Null", u(60.)), ("Default", u(200.)), ("Key", u(150.)), ("Comment", u(0.)), ("", u(76.))];
-        let mut list = v_flex().child(Self::header_row(&cols, cx));
+        let mut list = v_flex().min_w(u(TABLE_W)).child(Self::header_row(&cols, cx));
         for c in &st.columns {
             let dropped = self.change.drop_columns.contains(&c.name);
             let renamed = self.change.rename_columns.get(&c.name).cloned();
@@ -357,10 +372,12 @@ impl StructureView {
                     .text_size(u(13.5))
                     .when(dropped, |el| el.bg(theme.red.opacity(0.07)).line_through().text_color(theme.muted_foreground))
                     .when(renamed.is_some(), |el| el.bg(theme.yellow.opacity(0.07)))
-                    .child(div().w(u(40.)).text_color(theme.muted_foreground).font_family(mono.clone()).text_size(u(12.5)).child(c.ordinal.to_string()))
+                    .child(div().flex_none().w(u(40.)).text_color(theme.muted_foreground).font_family(mono.clone()).text_size(u(12.5)).child(c.ordinal.to_string()))
                     .child(
                         h_flex()
+                            .flex_none()
                             .w(u(220.))
+                            .overflow_hidden()
                             .gap_1p5()
                             .items_center()
                             .when(c.pk, |el| el.child(Icon::new(DIcon::Key).small().text_color(theme.yellow)))
@@ -383,12 +400,13 @@ impl StructureView {
                                 },
                             }),
                     )
-                    .child(div().w(u(200.)).truncate().font_family(mono.clone()).text_size(u(13.)).text_color(theme.blue_light).child(c.type_name.clone()))
-                    .child(div().w(u(60.)).text_color(theme.muted_foreground).child(if c.nullable { "yes" } else { "no" }))
-                    .child(div().w(u(200.)).truncate().font_family(mono.clone()).text_size(u(13.)).text_color(theme.muted_foreground).child(c.default.clone().unwrap_or_default()))
+                    .child(div().flex_none().w(u(200.)).truncate().font_family(mono.clone()).text_size(u(13.)).text_color(theme.blue_light).child(c.type_name.clone()))
+                    .child(div().flex_none().w(u(60.)).text_color(theme.muted_foreground).child(if c.nullable { "yes" } else { "no" }))
+                    .child(div().flex_none().w(u(200.)).truncate().font_family(mono.clone()).text_size(u(13.)).text_color(theme.muted_foreground).child(c.default.clone().unwrap_or_default()))
                     .child(
                         div()
                             .id(SharedString::from(format!("key-{}", c.name)))
+                            .flex_none()
                             .w(u(150.))
                             .truncate()
                             .text_size(u(12.5))
@@ -403,7 +421,7 @@ impl StructureView {
                             })),
                     )
                     .child(div().flex_1().min_w_0().truncate().text_color(theme.muted_foreground).child(c.comment.clone()))
-                    .child(h_flex().w(u(76.)).justify_end().invisible().group_hover("colrow", |s| s.visible()).when(editable, |el| {
+                    .child(h_flex().flex_none().w(u(76.)).justify_end().invisible().group_hover("colrow", |s| s.visible()).when(editable, |el| {
                         el.child(
                             data_ui::icon_button(SharedString::from(format!("ren-{}", c.name)), DIcon::Pen, "Rename")
                                 .on_click(cx.listener(move |this, _, window, cx| this.start_rename(&name, window, cx))),
@@ -424,11 +442,11 @@ impl StructureView {
                     .border_color(theme.border.opacity(0.6))
                     .bg(theme.green.opacity(0.07))
                     .text_size(u(13.5))
-                    .child(div().w(u(40.)).text_color(theme.green).child("+"))
-                    .child(div().w(u(220.)).font_weight(FontWeight::MEDIUM).child(a.name.clone()))
-                    .child(div().w(u(200.)).font_family(mono.clone()).text_size(u(13.)).text_color(theme.blue_light).child(a.type_name.clone()))
-                    .child(div().w(u(60.)).text_color(theme.muted_foreground).child(if a.nullable { "yes" } else { "no" }))
-                    .child(div().w(u(200.)).font_family(mono.clone()).text_size(u(13.)).text_color(theme.muted_foreground).child(a.default.clone().unwrap_or_default()))
+                    .child(div().flex_none().w(u(40.)).text_color(theme.green).child("+"))
+                    .child(div().flex_none().w(u(220.)).font_weight(FontWeight::MEDIUM).child(a.name.clone()))
+                    .child(div().flex_none().w(u(200.)).font_family(mono.clone()).text_size(u(13.)).text_color(theme.blue_light).child(a.type_name.clone()))
+                    .child(div().flex_none().w(u(60.)).text_color(theme.muted_foreground).child(if a.nullable { "yes" } else { "no" }))
+                    .child(div().flex_none().w(u(200.)).font_family(mono.clone()).text_size(u(13.)).text_color(theme.muted_foreground).child(a.default.clone().unwrap_or_default()))
                     .child(div().flex_1())
                     .child(data_ui::icon_button(("rm-add", i), DIcon::X, "Remove").on_click(cx.listener(move |this, _, _, cx| {
                         if i < this.change.add_columns.len() {
@@ -481,7 +499,7 @@ impl StructureView {
         let mono = theme.mono_font_family.clone();
         let editable = !self.read_only;
         let cols = [("Name", u(260.)), ("Columns", u(0.)), ("Kind", u(120.)), ("Method", u(100.)), ("", u(44.))];
-        let mut list = v_flex().child(Self::header_row(&cols, cx));
+        let mut list = v_flex().min_w(u(TABLE_W)).child(Self::header_row(&cols, cx));
         if st.indexes.is_empty() {
             list = list.child(div().p_3().child(data_ui::muted("No indexes.", cx)));
         }
@@ -500,7 +518,7 @@ impl StructureView {
                     .border_color(theme.border.opacity(0.6))
                     .text_size(u(13.5))
                     .when(dropped, |el| el.bg(theme.red.opacity(0.07)).line_through().text_color(theme.muted_foreground))
-                    .child(div().w(u(260.)).truncate().font_weight(FontWeight::MEDIUM).child(ix.name.clone()))
+                    .child(div().flex_none().w(u(260.)).truncate().font_weight(FontWeight::MEDIUM).child(ix.name.clone()))
                     .child(
                         div()
                             .flex_1()
@@ -510,8 +528,8 @@ impl StructureView {
                             .text_size(u(13.))
                             .child(if ix.where_clause.is_empty() { ix.columns.join(", ") } else { format!("{}  WHERE {}", ix.columns.join(", "), ix.where_clause) }),
                     )
-                    .child(div().w(u(120.)).text_color(if ix.primary { theme.yellow } else { theme.muted_foreground }).child(kind))
-                    .child(div().w(u(100.)).text_color(theme.muted_foreground).child(ix.method.clone()))
+                    .child(div().flex_none().w(u(120.)).text_color(if ix.primary { theme.yellow } else { theme.muted_foreground }).child(kind))
+                    .child(div().flex_none().w(u(100.)).text_color(theme.muted_foreground).child(ix.method.clone()))
                     .child(h_flex().w(u(44.)).justify_end().invisible().group_hover("ixrow", |s| s.visible()).when(can_drop, |el| {
                         el.child(
                             data_ui::icon_button(SharedString::from(format!("dropix-{}", ix.name)), if dropped { DIcon::Undo } else { DIcon::Trash }, if dropped { "Keep" } else { "Drop index" })
@@ -676,6 +694,6 @@ impl Render for StructureView {
             .bg(cx.theme().background)
             .child(tabs)
             .when_some(error_line, |el, e| el.child(div().p_2().child(data_ui::error_box(e, cx))))
-            .child(div().id("st-body").flex_1().min_h_0().overflow_y_scroll().child(body))
+            .child(div().id("st-body").flex_1().min_h_0().overflow_scroll().child(body))
     }
 }

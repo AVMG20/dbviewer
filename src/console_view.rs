@@ -243,7 +243,13 @@ impl ConsoleView {
                 }
             }),
             // the history list shows the saved queries and their names
-            cx.observe(&ws, |_, _, cx| cx.notify()),
+            cx.observe(&ws, |this, _, cx| {
+                // the connection was edited while this console is open
+                if let Some(cfg) = crate::shell_workspace::connection(cx, &this.conn_id) {
+                    (this.color, this.conn_name) = (cfg.color, cfg.name);
+                }
+                cx.notify();
+            }),
             // typing is saved with a delay: don't lose the tail when the tab or the app closes
             cx.on_release(|this, cx| this.flush(cx)),
             cx.on_app_quit(|this, cx| {
@@ -417,6 +423,11 @@ impl ConsoleView {
     }
 
     // ---- contract with the shell -----------------------------------------------------------
+
+    /// The schema it runs in, "" = the connection's default.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
 
     #[allow(dead_code)]
     pub fn conn_id(&self) -> &str {
@@ -605,7 +616,10 @@ impl ConsoleView {
         let text = self.text(cx);
         let sel = self.editor.read(cx).selected_range();
         let range = if sel.is_empty() { 0..text.len() } else { sel };
-        let formatted = sqltext::format_sql(&text[range.clone()]);
+        let Some(formatted) = sqltext::format_sql(self.driver, &text[range.clone()]) else {
+            window.push_notification("Left as it is: formatting would change more than the layout here", cx);
+            return;
+        };
         if !formatted.trim().is_empty() && formatted != text[range.clone()] {
             let caret = range.start + formatted.len();
             self.replace_range(range, formatted, caret, window, cx);
@@ -817,8 +831,10 @@ impl ConsoleView {
 
     /// ⌘↵: runs the selection, or the statement at the cursor.
     pub(crate) fn run_statement(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(sql) = self.current_sql(cx) {
-            self.run_sql(sql, false, window, cx);
+        match self.current_sql(cx) {
+            Some(sql) => self.run_sql(sql, false, window, cx),
+            None if self.text(cx).trim().is_empty() => {}
+            None => window.push_notification("No statement at the cursor", cx),
         }
     }
 
@@ -939,7 +955,12 @@ impl ConsoleView {
                     }
                 }
                 out.active = results.iter().position(|r| !r.error.is_empty()).or_else(|| results.iter().rposition(|r| r.has_result_set)).unwrap_or(results.len().saturating_sub(1));
-                out.entries = self.make_entries(results, window, cx);
+                out.entries = self.make_entries(results, out.schema.clone(), window, cx);
+                // the session stays in the database of a `USE`: the picker follows, and with it
+                // export, explain and the next session
+                if let Some(e) = out.entries.iter().rev().find(|e| e.result.error.is_empty() && sqltext::use_target(self.driver, &e.result.statement).is_some()) {
+                    self.set_schema(e.schema.clone(), cx);
+                }
             }
             Err(e) => {
                 out.canceled = e.code == ErrorCode::Canceled;
@@ -949,6 +970,7 @@ impl ConsoleView {
                 }
             }
         }
+        crate::shell_workspace::refresh_status(&self.conn_id, cx);
         self.output = Some(out);
         self.recall = None;
         self.history_scroll.set_offset(point(px(0.), px(0.)));
@@ -976,7 +998,7 @@ impl ConsoleView {
             conn_id: self.conn_id.clone(),
             query_id: query_id.clone(),
             sql: entry.result.statement.clone(),
-            schema: out.schema.clone(),
+            schema: entry.schema.clone(),
             max_rows: size,
             session_id: self.tab_id.clone(),
             page: Some(offset),
@@ -1032,14 +1054,18 @@ impl ConsoleView {
     }
 
     /// Wraps results in entries (grids for result sets) and subscribes to the grids.
-    fn make_entries(&mut self, results: Vec<QueryResult>, window: &mut Window, cx: &mut Context<Self>) -> Vec<ResultEntry> {
+    fn make_entries(&mut self, results: Vec<QueryResult>, mut schema: String, window: &mut Window, cx: &mut Context<Self>) -> Vec<ResultEntry> {
         let (driver, conn) = (self.driver, self.conn_id.clone());
         let mut out = Vec::new();
         let pageable = can_page(driver, &results.iter().map(|r| r.statement.as_str()).collect::<Vec<_>>());
         for (r, pageable) in results.into_iter().zip(pageable) {
             let label = statement_label(driver, &r.statement);
+            if let Some(name) = sqltext::use_target(driver, &r.statement).filter(|_| r.error.is_empty()) {
+                schema = name;
+            }
+            let schema = schema.clone();
             if !r.has_result_set || !r.error.is_empty() {
-                out.push(ResultEntry { label, result: r, grid: None, pageable: false, _sub: None });
+                out.push(ResultEntry { label, schema, result: r, grid: None, pageable: false, _sub: None });
                 continue;
             }
             let grid = cx.new(DataGrid::new);
@@ -1060,7 +1086,7 @@ impl ConsoleView {
                 }
                 _ => {}
             });
-            out.push(ResultEntry { label, result: r, grid: Some(grid), pageable, _sub: Some(sub) });
+            out.push(ResultEntry { label, schema, result: r, grid: Some(grid), pageable, _sub: Some(sub) });
         }
         out
     }
@@ -1134,22 +1160,22 @@ impl ConsoleView {
     /// "Open in tab": a plain single-table SELECT opens the table (with its WHERE / ORDER BY);
     /// anything else opens the result full-tab.
     pub(crate) fn open_result(&mut self, cx: &mut Context<Self>) {
-        let Some(result) = self.active_entry().map(|e| e.result.clone()) else { return };
+        let Some((result, ran_in)) = self.active_entry().map(|e| (e.result.clone(), e.schema.clone())) else { return };
         let sql = result.statement.clone();
         if let Some((table, schema, where_clause, order_by)) = simple_select(&sql) {
-            let schema = if schema.is_empty() { result.source.as_ref().map(|t| t.schema.clone()).unwrap_or_else(|| self.schema.clone()) } else { schema };
+            let schema = if schema.is_empty() { result.source.as_ref().map(|t| t.schema.clone()).unwrap_or(ran_in) } else { schema };
             let table = dbviewer_core::TableRef { conn_id: self.conn_id.clone(), schema, table };
             cx.emit(ViewEvent::OpenTableFiltered { table, where_clause, order_by });
             return;
         }
-        cx.emit(ViewEvent::OpenResult { conn_id: self.conn_id.clone(), schema: self.schema.clone(), sql, result: Box::new(result) });
+        cx.emit(ViewEvent::OpenResult { conn_id: self.conn_id.clone(), schema: ran_in, sql, result: Box::new(result) });
     }
 
     pub(crate) fn export_result(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(r) = self.active_entry().map(|e| &e.result) else { return };
+        let Some((r, schema)) = self.active_entry().map(|e| (&e.result, e.schema.clone())) else { return };
         let src = data_dialogs::ExportSource {
             conn_id: self.conn_id.clone(),
-            schema: self.schema.clone(),
+            schema,
             page: None,
             sql: r.statement.clone(),
             columns: r.columns.iter().map(|c| c.name.clone()).collect(),

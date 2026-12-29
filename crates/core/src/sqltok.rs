@@ -396,12 +396,73 @@ fn is_trigger_body(cur: &[Token]) -> bool {
     if cur.len() < 2 || !cur[0].is("create") {
         return false;
     }
-    cur[1..].iter().take(8).take_while(|t| !t.punct("(")).any(|t| t.is("trigger") || t.is("procedure") || t.is("function") || t.is("event"))
+    // DEFINER=CURRENT_USER() has the only parentheses that may come first
+    let head = cur[1..].iter().enumerate().take(10).take_while(|(i, t)| !t.punct("(") || cur.get(i + 2).is_some_and(|n| n.punct(")")));
+    head.map(|(_, t)| t).any(|t| t.is("trigger") || t.is("procedure") || t.is("function") || t.is("event"))
 }
 
 /// Splits a script into statements on top-level ';'. Token-less statements are dropped.
 pub(crate) fn split(d: Driver, sql: &str) -> Vec<Range> {
-    split_tokens(tokenize(d, sql))
+    let res = tokenize(d, sql);
+    if d == Driver::Mysql && res.tokens.iter().any(|t| is_delimiter_line(sql, t)) {
+        return split_delimited(d, sql, &res.tokens);
+    }
+    split_tokens(res)
+}
+
+/// `DELIMITER //` on a line of its own: a command of the mysql client, not SQL.
+fn is_delimiter_line(sql: &str, t: &Token) -> bool {
+    t.is("delimiter") && sql[..t.start].rsplit('\n').next().is_some_and(|before| before.trim().is_empty()) && sql[t.end..].starts_with([' ', '\t'])
+}
+
+/// Splits a mysql client script that changes the delimiter around procedures and triggers.
+fn split_delimited(d: Driver, sql: &str, toks: &[Token]) -> Vec<Range> {
+    let mut out = vec![];
+    let mut delimiter = ";".to_string();
+    let mut chunk = |delimiter: &str, from: usize, to: usize| {
+        let res = tokenize(d, &sql[from..to]);
+        let shift = |mut t: Token| {
+            (t.start, t.end) = (t.start + from, t.end + from);
+            t
+        };
+        if delimiter == ";" {
+            out.extend(split_tokens(res).into_iter().map(|r| Range { start: r.start + from, end: r.end + from, tokens: r.tokens.into_iter().map(shift).collect() }));
+            return;
+        }
+        let mut cur: Vec<Token> = vec![];
+        let mut skip_to = 0;
+        let mut flush = |cur: &mut Vec<Token>| {
+            if let (Some(a), Some(b)) = (cur.first(), cur.last()) {
+                out.push(Range { start: a.start, end: b.end, tokens: std::mem::take(cur) });
+            }
+        };
+        for t in res.tokens.into_iter().map(shift) {
+            if t.start < skip_to {
+                continue;
+            }
+            if sql[t.start..to].starts_with(delimiter) {
+                skip_to = t.start + delimiter.len();
+                flush(&mut cur);
+                continue;
+            }
+            cur.push(t);
+        }
+        flush(&mut cur);
+    };
+    let mut from = 0;
+    for t in toks.iter().filter(|t| is_delimiter_line(sql, t)) {
+        if t.start < from {
+            continue;
+        }
+        chunk(&delimiter, from, t.start);
+        let end = sql[t.end..].find('\n').map_or(sql.len(), |i| t.end + i);
+        if let Some(new) = sql[t.end..end].split_whitespace().next() {
+            delimiter = new.to_string();
+        }
+        from = end;
+    }
+    chunk(&delimiter, from, sql.len());
+    out
 }
 
 fn split_tokens(res: Tokens) -> Vec<Range> {
@@ -529,7 +590,26 @@ fn is_write_word(toks: &[Token], k: usize) -> bool {
     }
     let next = toks.get(k + 1);
     let next_is = |w: &str| next.is_some_and(|n| n.is(w));
+    let prev = k.checked_sub(1).map(|p| &toks[p]);
+    if prev.is_some_and(|p| p.punct(".")) {
+        return false; // a column: `t.copy`
+    }
+    // these only do something at the start of a statement; after one of these they are a name
+    let named = || {
+        prev.is_some_and(|p| {
+            (p.kind == Kind::Punct && matches!(p.text.as_str(), "," | "=" | "<" | ">" | "+" | "-" | "*" | "/"))
+                || matches!(p.lower.as_str(), "select" | "where" | "and" | "or" | "by" | "on" | "distinct" | "not" | "having" | "when" | "then" | "else" | "between" | "like" | "as") && p.kind == Kind::Word
+        })
+    };
     match t.lower.as_str() {
+        // the functions INSERT(str, …) and TRUNCATE(n, d)
+        "insert" | "truncate" => !next.is_some_and(|n| n.punct("(")),
+        "notify" | "listen" | "unlisten" | "reset" | "copy" | "cluster" | "refresh" | "handler" | "flush" | "purge" | "attach" | "detach" | "repair"
+        | "optimize" | "shutdown" | "install" | "uninstall" | "discard" | "persist" | "rename" | "binlog"
+            if named() =>
+        {
+            false
+        }
         "start" => next_is("transaction"),
         "release" => next_is("savepoint"),
         "load" => next_is("data") || next_is("xml") || next_is("index") || next.is_some_and(|n| n.kind == Kind::Str),
@@ -1115,6 +1195,28 @@ mod tests {
 
     fn ro(d: Driver, s: &str) -> String {
         read_only_check(d, s)
+    }
+
+    #[test]
+    fn client_delimiters() {
+        let sql = "select 1;\nDELIMITER $$\nCREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET @x = '$$'; SET @y = 1; END $$\ndrop table b$$\ndelimiter ;\nselect 2; select 'x\ndelimiter //'";
+        let got: Vec<&str> = split(Driver::Mysql, sql).iter().map(|r| &sql[r.start..r.end]).collect();
+        assert_eq!(got, ["select 1", "CREATE TRIGGER t BEFORE INSERT ON a FOR EACH ROW BEGIN SET @x = '$$'; SET @y = 1; END", "drop table b", "select 2", "select 'x\ndelimiter //'"]);
+        for sql in ["select delimiter from t", "select a,\n delimiter\n from t; select 1"] {
+            assert_eq!(split(Driver::Mysql, sql).len(), 1 + sql.matches(';').count(), "{sql}");
+        }
+        assert_eq!(split(Driver::Mysql, "CREATE DEFINER=CURRENT_USER() PROCEDURE p() BEGIN select 1; select 2; END; select 3").len(), 2);
+        assert_eq!(split(Driver::Mysql, "create table t (`function` int, begin int); select 1").len(), 2);
+    }
+
+    #[test]
+    fn names_that_look_like_writes() {
+        for sql in ["select truncate(price, 2), insert('abc', 1, 1, 'x') from t", "select notify, t.copy, a as reset from t where flush = 1 order by handler", "select t.update from t"] {
+            assert_eq!(read_only_check(Driver::Mysql, sql), "", "{sql}");
+        }
+        for sql in ["with x as (delete from t returning 1) select * from x", "explain analyze insert into t values (1)", "select * from t for update", "select 1 into outfile 'x'", "truncate t", "(copy t to 'x')", "select * from t lock in share mode"] {
+            assert_ne!(read_only_check(Driver::Postgres, sql), "", "{sql}");
+        }
     }
 
     #[test]

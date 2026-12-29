@@ -34,20 +34,38 @@ pub fn reads_only(driver: Driver, sql: &str) -> bool {
     sqltok::script_reads_only(driver, sql)
 }
 
-/// The statement containing byte offset `cursor` (or the nearest one before it).
+/// The statement byte offset `cursor` is about: the one it is in or right behind (on the same
+/// line), else the next one when it is on a comment above it. Below the last statement that one,
+/// but nothing on an empty line between two: that must not run the one before again.
 pub fn statement_at(driver: Driver, sql: &str, cursor: usize) -> Option<StatementRange> {
-    let all = split_statements(driver, sql);
-    let mut best: Option<StatementRange> = None;
-    for s in &all {
-        if s.start <= cursor {
-            best = Some(s.clone());
-        }
-        // the cursor sits inside, or right after the statement (before its ';')
-        if cursor >= s.start && cursor <= s.end {
-            return Some(s.clone());
-        }
+    let mut all = split_statements(driver, sql);
+    if let Some(i) = all.iter().position(|s| cursor >= s.start && cursor <= s.end) {
+        return Some(all.swap_remove(i));
     }
-    best.or_else(|| all.into_iter().next())
+    let cursor = cursor.min(sql.len());
+    let next = all.iter().position(|s| s.start > cursor);
+    let Some(prev) = next.unwrap_or(all.len()).checked_sub(1) else {
+        return next.map(|i| all.swap_remove(i));
+    };
+    if !sql[all[prev].end..cursor].contains('\n') {
+        return Some(all.swap_remove(prev));
+    }
+    let start = sql[..cursor].rfind('\n').map_or(0, |i| i + 1);
+    let end = sql[cursor..].find('\n').map_or(sql.len(), |i| cursor + i);
+    match (next, sql[start..end].trim().is_empty()) {
+        (Some(next), false) => Some(all.swap_remove(next)),
+        (None, true) => Some(all.swap_remove(prev)),
+        _ => None,
+    }
+}
+
+/// The database a MySQL `USE` statement switches to.
+pub fn use_target(driver: Driver, stmt: &str) -> Option<String> {
+    let toks = sqltok::tokenize(driver, stmt).tokens;
+    match toks.as_slice() {
+        [first, name, ..] if driver == Driver::Mysql && first.is("use") => Some(sqltok::ident_text(name)),
+        _ => None,
+    }
 }
 
 /// Quotes an identifier for the dialect (`name`, "name").
@@ -76,8 +94,38 @@ pub fn find_filter(driver: Driver, column: &str, mode: &str, term: &str, case_se
     crate::query::find_filter(driver, column, mode, term, case_sensitive)
 }
 
-/// Pretty-prints SQL (console "Format").
-pub fn format_sql(sql: &str) -> String {
+/// Pretty-prints SQL (console "Format"): only whitespace and the case of keywords change. `None`
+/// when the formatter would change more than that (it splits some strings and operators).
+pub fn format_sql(driver: Driver, sql: &str) -> Option<String> {
+    let out = pretty(sql);
+    let (old, new) = (sqltok::tokenize(driver, sql).tokens, sqltok::tokenize(driver, &out).tokens);
+    // the comments are what is left between the tokens
+    let squeezed = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+    let comments = |sql: &str, toks: &[sqltok::Token]| {
+        let mut pos = 0;
+        let mut out: Vec<String> = toks.iter().map(|t| squeezed(&sql[std::mem::replace(&mut pos, t.end)..t.start])).collect();
+        out.push(squeezed(&sql[pos..]));
+        out
+    };
+    let same = |a: &sqltok::Token, b: &sqltok::Token| a.kind == b.kind && if a.kind == sqltok::Kind::Word { a.lower == b.lower } else { a.text == b.text };
+    if old.len() != new.len() || !old.iter().zip(&new).all(|(a, b)| same(a, b)) || comments(sql, &old) != comments(&out, &new) {
+        return None;
+    }
+    // names keep their case: a table called `session` is not a keyword
+    let keywords: std::collections::HashSet<usize> =
+        statement_parts(driver, &out).into_iter().filter(|(_, p)| matches!(p, SqlPart::Keyword | SqlPart::Modifier | SqlPart::Type)).map(|(r, _)| r.start).collect();
+    let mut fixed = String::with_capacity(out.len());
+    let mut pos = 0;
+    for (a, b) in old.iter().zip(&new) {
+        fixed.push_str(&out[pos..b.start]);
+        fixed.push_str(if keywords.contains(&b.start) { &b.text } else { &a.text });
+        pos = b.end;
+    }
+    fixed.push_str(&out[pos..]);
+    Some(fixed)
+}
+
+fn pretty(sql: &str) -> String {
     let opts = sqlformat::FormatOptions {
         indent: sqlformat::Indent::Spaces(2),
         uppercase: Some(true),
@@ -353,6 +401,19 @@ mod tests {
     }
 
     #[test]
+    fn formatting_changes_only_whitespace_and_keywords() {
+        let f = |s: &str| format_sql(Driver::Mysql, s);
+        assert_eq!(f("select a,Session from session where x=1 -- hi").unwrap(), "SELECT\n  a,\n  Session\nFROM\n  session\nWHERE\n  x = 1 -- hi");
+        for sql in ["select 'a\\\\', 'b'", "select x'AB'", "select @@global.x"] {
+            if let Some(out) = f(sql) {
+                let words = |s: &str| s.split_whitespace().collect::<String>().to_lowercase();
+                assert_eq!(words(&out), words(sql));
+            }
+        }
+        assert_eq!(f("select 'a\\\\', 'b'"), None);
+    }
+
+    #[test]
     fn statement_coloring() {
         let words = |s: &'static str| statement_parts(Driver::Mysql, s).into_iter().filter(|(_, p)| *p == SqlPart::Keyword).map(|(r, _)| &s[r]).collect::<Vec<_>>();
         assert_eq!(words("WITH c AS (SELECT left(a, 1) FROM t LEFT JOIN u"), ["WITH", "AS", "SELECT", "FROM", "LEFT", "JOIN"]);
@@ -403,7 +464,15 @@ mod tests {
         assert!(r[1].writes && r[1].no_where);
         assert_eq!(statement_at(Driver::Mysql, sql, 12).unwrap().kind, "update");
         assert_eq!(statement_at(Driver::Mysql, sql, 9).unwrap().kind, "select");
-        assert!(format_sql("select a,b from t where x=1").contains("FROM"));
+        // on a comment: the statement below it; on an empty line between two: none
+        let sql = "delete from a;\n\n-- newest\nselect 1;\n\n";
+        let at = |needle: &str, plus: usize| statement_at(Driver::Mysql, sql, sql.find(needle).unwrap() + plus).map(|s| s.kind);
+        assert_eq!(at("-- newest", 3).as_deref(), Some("select"));
+        assert_eq!(at("\n\n--", 1), None);
+        assert_eq!(at("a;", 2).as_deref(), Some("delete"));
+        assert_eq!(statement_at(Driver::Mysql, sql, sql.len()).unwrap().kind, "select");
+        assert_eq!(statement_at(Driver::Mysql, "-- x\nselect 1", 0).unwrap().kind, "select");
+        assert_eq!(statement_at(Driver::Mysql, "delete from a;\n-- done", 20), None);
     }
 }
 

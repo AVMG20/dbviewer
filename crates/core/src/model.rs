@@ -790,6 +790,25 @@ pub struct StructureChange {
     pub add_columns: Vec<ColumnDef>,
 }
 
+impl StructureChange {
+    /// Drops the first `n` steps, in the order `structure_statements` makes them: they are done.
+    pub fn skip(&mut self, n: usize) {
+        let mut left = n;
+        let mut take = |len: usize| {
+            let k = left.min(len);
+            left -= k;
+            k
+        };
+        self.drop_indexes.drain(..take(self.drop_indexes.len()));
+        self.drop_columns.drain(..take(self.drop_columns.len()));
+        self.rename_columns.retain(|o, n| !n.trim().is_empty() && n.trim() != o);
+        for _ in 0..take(self.rename_columns.len()) {
+            self.rename_columns.pop_first();
+        }
+        self.add_columns.drain(..take(self.add_columns.len()));
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct ColumnDef {
@@ -1068,6 +1087,21 @@ pub struct AiAnswer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_change_skips_done_steps() {
+        let mut c = StructureChange {
+            drop_indexes: vec!["i".into()],
+            drop_columns: vec!["a".into(), "b".into()],
+            rename_columns: [("c", "c"), ("d", "e"), ("f", "g")].map(|(o, n)| (o.to_string(), n.to_string())).into(),
+            add_columns: vec![ColumnDef { name: "n".into(), ..Default::default() }],
+            ..Default::default()
+        };
+        c.skip(4);
+        assert!(c.drop_indexes.is_empty() && c.drop_columns.is_empty());
+        assert_eq!(c.rename_columns.keys().collect::<Vec<_>>(), ["f"]);
+        assert_eq!(c.add_columns.len(), 1);
+    }
 
     #[test]
     fn legacy_ai_settings_load_as_claude() {

@@ -65,6 +65,24 @@ pub fn ws(cx: &App) -> Entity<Workspace> {
     cx.global::<GlobalWorkspace>().0.clone()
 }
 
+/// Core reconnects by itself (or finds out a connection is gone) while it runs something: call
+/// this afterwards, so the UI shows the same.
+pub fn refresh_status(id: &str, cx: &mut App) {
+    let id = id.to_string();
+    let ws = ws(cx).downgrade();
+    let task = state::call(cx, move |core| Ok(core.connection_status(&id)));
+    cx.spawn(async move |cx| {
+        let Ok(status) = task.await else { return };
+        ws.update(cx, |ws, cx| {
+            if !ws.connecting.contains(&status.conn_id) && ws.conn(&status.conn_id).is_some() && ws.statuses.get(&status.conn_id) != Some(&status) {
+                ws.set_status(status, cx);
+            }
+        })
+        .ok();
+    })
+    .detach();
+}
+
 /// The saved config of a connection of the current project.
 pub fn connection(cx: &App, id: &str) -> Option<ConnectionConfig> {
     ws(cx).read(cx).connections.iter().find(|c| c.id == id).cloned()
