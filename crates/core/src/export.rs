@@ -1,5 +1,6 @@
 //! Streams a table (page source) or a single read query to CSV, TSV, JSON, SQL or Markdown.
-//! Rows go straight from the database to `<path>.part`, renamed on success.
+//! Rows go straight from the database to `<path>.part`, renamed on success, or to a size-capped
+//! string for the clipboard.
 use crate::conn::{Pool, with_read};
 use crate::copy::md_escape;
 use crate::driver::{Cell, RawCol, Sink, encode, quote_ident};
@@ -12,8 +13,31 @@ use std::io::Write;
 use std::sync::Arc;
 use std::time::Instant;
 
-struct Writer {
-    out: std::io::BufWriter<std::fs::File>,
+/// The clipboard holds everything in memory (as does the app pasted into).
+const MAX_TEXT: usize = 64 * 1024 * 1024;
+
+/// In-memory output that refuses to grow past `max` bytes.
+struct Capped {
+    buf: Vec<u8>,
+    max: usize,
+}
+
+impl Write for Capped {
+    fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len() + b.len() > self.max {
+            return Err(std::io::Error::other(format!("over {} MB, too large for the clipboard: export to a file instead", self.max / (1024 * 1024))));
+        }
+        self.buf.extend_from_slice(b);
+        Ok(b.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+struct Writer<W: Write> {
+    out: W,
     format: ExportFormat,
     driver: Driver,
     table: String,
@@ -38,8 +62,7 @@ fn csv_field(s: &str, d: char) -> String {
     }
 }
 
-
-impl Writer {
+impl<W: Write> Writer<W> {
     fn begin(&mut self) -> std::io::Result<()> {
         let names: Vec<&str> = self.sel.iter().map(|&i| self.cols[i].name.as_str()).collect();
         match self.format {
@@ -132,7 +155,7 @@ impl Writer {
     }
 }
 
-impl Sink for Writer {
+impl<W: Write> Sink for Writer<W> {
     fn columns(&mut self, cols: &[RawCol]) {
         self.cols = cols.to_vec();
         if let Some(mk) = &self.meta_kinds {
@@ -174,7 +197,7 @@ impl Sink for Writer {
     }
 }
 
-impl Writer {
+impl<W: Write> Writer<W> {
     fn row_vals(&mut self, vals: Vec<Value>) -> std::io::Result<()> {
         self.write_row(vals)?;
         self.rows += 1;
@@ -182,11 +205,38 @@ impl Writer {
     }
 }
 
+/// To the file `req.path`.
 pub(crate) fn export(pool: &Arc<Pool>, req: &ExportRequest, cols: &[Column], table: Option<&Table>) -> Result<ExportResult> {
     let start = Instant::now();
     if !std::path::Path::new(&req.path).is_absolute() {
         return Err(invalid("export path must be absolute"));
     }
+    let part = format!("{}.part", req.path);
+    let file = std::fs::File::create(&part).map_err(|e| invalid(format!("cannot write {}: {e}", req.path)))?;
+    let rows = match stream(pool, req, cols, table, std::io::BufWriter::with_capacity(256 * 1024, file)) {
+        Ok((_, rows)) => rows,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            return Err(e);
+        }
+    };
+    std::fs::rename(&part, &req.path)?;
+    let bytes = std::fs::metadata(&req.path).map(|m| m.len() as i64).unwrap_or(0);
+    Ok(ExportResult { path: req.path.clone(), rows, bytes, duration_ms: elapsed_ms(start) })
+}
+
+/// To a string (`req.path` is ignored), with the row count.
+pub(crate) fn export_text(pool: &Arc<Pool>, req: &ExportRequest, cols: &[Column], table: Option<&Table>) -> Result<(String, i64)> {
+    let (out, rows) = stream(pool, req, cols, table, Capped { buf: vec![], max: MAX_TEXT })?;
+    let mut text = String::from_utf8(out.buf).map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
+    if text.ends_with('\n') {
+        text.pop();
+    }
+    Ok((text, rows))
+}
+
+/// Writes the whole source to `out`; returns it with the row count.
+fn stream<W: Write>(pool: &Arc<Pool>, req: &ExportRequest, cols: &[Column], table: Option<&Table>, out: W) -> Result<(W, i64)> {
     let d = pool.driver;
     let (q, params, table_name, meta_kinds) = if let Some(page) = &req.page {
         check_fragments(pool, &[&page.where_clause, &page.order_by])?;
@@ -215,10 +265,8 @@ pub(crate) fn export(pool: &Arc<Pool>, req: &ExportRequest, cols: &[Column], tab
     } else {
         return Err(invalid("export needs a page or sql source"));
     };
-    let part = format!("{}.part", req.path);
-    let file = std::fs::File::create(&part).map_err(|e| invalid(format!("cannot write {}: {e}", req.path)))?;
     let mut w = Writer {
-        out: std::io::BufWriter::with_capacity(256 * 1024, file),
+        out,
         format: req.format,
         driver: d,
         table: quote_ident(d, &table_name),
@@ -243,23 +291,27 @@ pub(crate) fn export(pool: &Arc<Pool>, req: &ExportRequest, cols: &[Column], tab
         }
         c.query(&q, &params, &mut w)
     });
-    let finish = (|| -> Result<()> {
-        r?;
-        if let Some(e) = w.err.take() {
-            return Err(err(ErrorCode::Internal, e.to_string()));
-        }
-        if !w.begun {
-            w.begin().map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        }
-        w.end().map_err(|e| err(ErrorCode::Internal, e.to_string()))?;
-        Ok(())
-    })();
-    if let Err(e) = finish {
-        let _ = std::fs::remove_file(&part);
-        return Err(e);
+    r?;
+    let internal = |e: std::io::Error| err(ErrorCode::Internal, e.to_string());
+    if let Some(e) = w.err.take() {
+        return Err(internal(e));
     }
-    drop(w.out);
-    std::fs::rename(&part, &req.path)?;
-    let bytes = std::fs::metadata(&req.path).map(|m| m.len() as i64).unwrap_or(0);
-    Ok(ExportResult { path: req.path.clone(), rows: w.rows, bytes, duration_ms: elapsed_ms(start) })
+    if !w.begun {
+        w.begin().map_err(internal)?;
+    }
+    w.end().map_err(internal)?;
+    Ok((w.out, w.rows))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_output_refuses_to_grow_past_the_limit() {
+        let mut c = Capped { buf: vec![], max: 4 };
+        c.write_all(b"abcd").unwrap();
+        assert!(c.write_all(b"e").unwrap_err().to_string().contains("too large for the clipboard"));
+        assert_eq!(c.buf, b"abcd");
+    }
 }

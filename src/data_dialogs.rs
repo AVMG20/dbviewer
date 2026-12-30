@@ -17,6 +17,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
 
+use crate::assets::Lucide;
 use crate::data_ui::{self, DIcon};
 use crate::state;
 
@@ -306,33 +307,36 @@ pub struct ExportSource {
     pub name: String,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum ExportTarget {
+    File,
+    Clipboard,
+}
+
 pub struct ExportView {
     src: ExportSource,
     format: ExportFormat,
     header: bool,
     selected: Vec<bool>,
-    running: bool,
+    running: Option<ExportTarget>,
     error: Option<String>,
 }
 
 impl ExportView {
-    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.running {
-            return;
+    /// Marks the view busy and returns the request without a path; None when already busy.
+    fn start(&mut self, target: ExportTarget, cx: &mut Context<Self>) -> Option<ExportRequest> {
+        if self.running.is_some() {
+            return None;
         }
-        let dir = dirs_downloads();
-        let name = format!("{}.{}", self.src.name, self.format.extension());
-        // busy from the save panel on: a second click must not open a second panel / export
-        self.running = true;
+        self.running = Some(target);
         self.error = None;
         cx.notify();
-        let rx = cx.prompt_for_new_path(&dir, Some(&name));
         let columns: Vec<String> = if self.selected.iter().all(|s| *s) {
             Vec::new()
         } else {
             self.src.columns.iter().zip(&self.selected).filter(|(_, s)| **s).map(|(c, _)| c.clone()).collect()
         };
-        let req_base = ExportRequest {
+        Some(ExportRequest {
             conn_id: self.src.conn_id.clone(),
             page: self.src.page.clone(),
             sql: self.src.sql.clone(),
@@ -342,24 +346,56 @@ impl ExportView {
             sql_table: self.src.page.as_ref().map(|p| p.table.clone()).unwrap_or_else(|| "export".into()),
             columns,
             schema: self.src.schema.clone(),
-        };
+        })
+    }
+
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(req) = self.start(ExportTarget::Clipboard, cx) else { return };
+        let task = state::run(cx, move |core| core.export_text(&req));
+        cx.spawn_in(window, async move |this, cx| {
+            let res = task.await;
+            // a dialog closed meanwhile drops the view: the clipboard then stays as it was
+            this.update_in(cx, |this, window, cx| {
+                this.running = None;
+                match res {
+                    Ok((text, rows)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        window.close_dialog(cx);
+                        window.push_notification(
+                            gpui_component::notification::Notification::success(format!("Copied {} to the clipboard", data_ui::plural(rows, "row", "rows"))),
+                            cx,
+                        );
+                    }
+                    Err(e) => this.error = Some(e.message),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // busy from the save panel on: a second click must not open a second panel / export
+        let Some(mut req) = self.start(ExportTarget::File, cx) else { return };
+        let name = format!("{}.{}", self.src.name, self.format.extension());
+        let rx = cx.prompt_for_new_path(&dirs_downloads(), Some(&name));
         cx.spawn_in(window, async move |this, cx| {
             let Ok(Ok(Some(path))) = rx.await else {
                 this.update(cx, |this, cx| {
-                    this.running = false;
+                    this.running = None;
                     cx.notify();
                 })
                 .ok();
                 return;
             };
-            let mut req = req_base;
             req.path = path.to_string_lossy().to_string();
             let Ok(task) = this.update(cx, |_, cx| state::run(cx, move |core| core.export(&req))) else {
                 return;
             };
             let res = task.await;
             this.update_in(cx, |this, window, cx| {
-                this.running = false;
+                this.running = None;
                 match res {
                     Ok(r) => {
                         window.close_dialog(cx);
@@ -398,6 +434,7 @@ impl Render for ExportView {
             ExportFormat::Markdown => "Markdown",
         };
         let all = self.selected.iter().all(|s| *s);
+        let any = self.selected.iter().any(|s| *s);
         v_flex()
             .gap_3()
             .child(
@@ -461,12 +498,21 @@ impl Render for ExportView {
                     .justify_end()
                     .child(Button::new("exp-cancel").label("Cancel").on_click(|_, window, cx| window.close_dialog(cx)))
                     .child(
+                        Button::new("exp-copy")
+                            .outline()
+                            .icon(Icon::new(Lucide("clipboard-copy")))
+                            .label("Copy to clipboard")
+                            .loading(self.running == Some(ExportTarget::Clipboard))
+                            .disabled(!any || self.running == Some(ExportTarget::File))
+                            .on_click(cx.listener(|this, _, window, cx| this.copy(window, cx))),
+                    )
+                    .child(
                         Button::new("exp-run")
                             .primary()
                             .icon(Icon::new(DIcon::Download))
                             .label("Export…")
-                            .loading(self.running)
-                            .disabled(!self.selected.iter().any(|s| *s))
+                            .loading(self.running == Some(ExportTarget::File))
+                            .disabled(!any || self.running == Some(ExportTarget::Clipboard))
                             .on_click(cx.listener(|this, _, window, cx| this.run(window, cx))),
                     ),
             )
@@ -476,7 +522,7 @@ impl Render for ExportView {
 pub fn open_export_dialog(src: ExportSource, window: &mut Window, cx: &mut App) {
     let n = src.columns.len();
     let title: SharedString = format!("Export {}", src.name).into();
-    let view = cx.new(|_| ExportView { src, format: ExportFormat::Csv, header: true, selected: vec![true; n], running: false, error: None });
+    let view = cx.new(|_| ExportView { src, format: ExportFormat::Csv, header: true, selected: vec![true; n], running: None, error: None });
     window.open_dialog(cx, move |d, _, _| d.title(title.clone()).w(px(560.)).child(view.clone()));
 }
 

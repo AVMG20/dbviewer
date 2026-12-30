@@ -342,19 +342,20 @@ fn changes_roundtrip(c: &Core, conn: &str, d: Driver) {
     std::fs::create_dir_all(&dir).unwrap();
     for f in ExportFormat::ALL {
         let path = dir.join(format!("out.{}", f.extension()));
-        let r = c
-            .export(&ExportRequest {
-                conn_id: conn.into(),
-                page: Some(PageRequest { conn_id: conn.into(), table: t.clone(), ..Default::default() }),
-                format: f,
-                path: path.to_string_lossy().into_owned(),
-                include_header: true,
-                ..Default::default()
-            })
-            .unwrap();
+        let req = ExportRequest {
+            conn_id: conn.into(),
+            page: Some(PageRequest { conn_id: conn.into(), table: t.clone(), ..Default::default() }),
+            format: f,
+            path: path.to_string_lossy().into_owned(),
+            include_header: true,
+            ..Default::default()
+        };
+        let r = c.export(&req).unwrap();
         assert_eq!(r.rows, 1);
         let body = std::fs::read_to_string(&path).unwrap();
         assert!(body.contains("renamed"), "{f:?}: {body}");
+        let (text, rows) = c.export_text(&ExportRequest { path: String::new(), ..req }).unwrap();
+        assert_eq!((format!("{text}\n"), rows), (body, 1), "{f:?}");
     }
     let r = c
         .export(&ExportRequest {

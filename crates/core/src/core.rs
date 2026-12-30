@@ -610,11 +610,20 @@ impl Core {
     /// Streams the whole source to `req.path`.
     pub fn export(&self, req: &ExportRequest) -> Result<ExportResult> {
         let p = self.pool(&req.conn_id)?;
-        let (cols, table) = match &req.page {
-            Some(pg) => (self.meta.columns(&p, &pg.schema, &pg.table, false)?, self.meta.table(&p, &pg.schema, &pg.table)),
-            None => (vec![], None),
-        };
+        let (cols, table) = self.export_meta(&p, req)?;
         crate::export::export(&p, req, &cols, table.as_ref())
+    }
+    /// The same as a string for the clipboard, with the row count. Fails when it gets too large.
+    pub fn export_text(&self, req: &ExportRequest) -> Result<(String, i64)> {
+        let p = self.pool(&req.conn_id)?;
+        let (cols, table) = self.export_meta(&p, req)?;
+        crate::export::export_text(&p, req, &cols, table.as_ref())
+    }
+    fn export_meta(&self, p: &Arc<Pool>, req: &ExportRequest) -> Result<(Vec<Column>, Option<Table>)> {
+        Ok(match &req.page {
+            Some(pg) => (self.meta.columns(p, &pg.schema, &pg.table, false)?, self.meta.table(p, &pg.schema, &pg.table)),
+            None => (vec![], None),
+        })
     }
     /// Searches a term in all text-ish columns of the schema's tables. Cancel with
     /// cancel_query(search_id). `progress` is called from the calling thread.
