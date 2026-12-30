@@ -4,7 +4,7 @@
 //! scroll smoothly. Supports cell/range/row/column selection, keyboard navigation, copy
 //! (TSV / CSV / JSON / Markdown / SQL), paste from spreadsheets, inline editing with staged
 //! changes (dirty cells, inserted and deleted rows), FK navigation, sorting from the header,
-//! resizable columns (persisted) and a long-value viewer.
+//! resizable columns (persisted), a panel with the full value of the current cell and a value editor.
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
@@ -22,13 +22,18 @@ use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::{ActiveTheme as _, IconNamed as _, Sizable as _, WindowExt as _, h_flex};
 
 use crate::data_ui::{self, DIcon};
+use crate::layout::{self, Pane};
 use crate::state;
+use crate::theme::u;
 
 pub const HEADER_H: Pixels = px(30.);
 const PAD: Pixels = px(10.);
 const BAR: Pixels = px(8.);
 const MIN_COL_W: Pixels = px(48.);
+/// Widest a column gets for its values by itself; more only when there is room left.
 const MAX_AUTO_W: Pixels = px(340.);
+/// Characters a column can grow to.
+const MAX_FIT_CHARS: usize = 120;
 const RESIZE_GRAB: Pixels = px(4.);
 const FILTER_HOT: Pixels = px(18.);
 /// Characters of a cell value that are shaped at most (the rest is cut with "…").
@@ -205,6 +210,16 @@ struct Layout {
     char_w: Pixels,
 }
 
+/// The value panel: shows the cell the cursor is on.
+struct Peek {
+    editor: Entity<EditorState>,
+    /// What it shows: rows generation, row, column and the value there.
+    at: Option<(u64, usize, usize, Value)>,
+    json: bool,
+    /// Loads the rest of a value that was cut for the grid.
+    load: Option<Task<()>>,
+}
+
 struct FindBar {
     input: Entity<InputState>,
     case_sensitive: bool,
@@ -244,6 +259,13 @@ pub struct DataGrid {
     generation: u64,
     columns: Vec<GridColumn>,
     widths: Vec<Pixels>,
+    /// Per column: the width it gets by itself, and the one that shows its values in full.
+    fit: Vec<(Pixels, Pixels)>,
+    /// `fit` was measured on rows, not only on the header.
+    measured: bool,
+    /// The space the widths were last fitted to.
+    fitted_to: Pixels,
+    peek: Option<Peek>,
     rows: Vec<Vec<Value>>,
     inserted: Vec<Vec<Value>>,
     edits: HashMap<(usize, usize), Value>,
@@ -310,6 +332,10 @@ impl DataGrid {
             generation: 0,
             columns: Vec::new(),
             widths: Vec::new(),
+            fit: Vec::new(),
+            measured: false,
+            fitted_to: px(0.),
+            peek: None,
             rows: Vec::new(),
             inserted: Vec::new(),
             edits: HashMap::new(),
@@ -369,8 +395,11 @@ impl DataGrid {
                 c
             })
             .collect();
-        if !same_cols || self.widths.len() != self.columns.len() {
-            self.widths = self.auto_widths(&rows);
+        // a table shows its header before its rows are there: measure again with them
+        if !same_cols || self.widths.len() != self.columns.len() || (!self.measured && !rows.is_empty()) {
+            self.fit = self.measure(&rows);
+            self.measured = !rows.is_empty();
+            self.fit_widths();
         }
         self.rows = rows;
         self.generation += 1;
@@ -534,7 +563,7 @@ impl DataGrid {
                     return;
                 }
                 this.saved_widths = saved;
-                this.apply_saved_widths();
+                this.fit_widths();
                 cx.notify();
             })
             .ok();
@@ -542,48 +571,64 @@ impl DataGrid {
         .detach();
     }
 
-    fn apply_saved_widths(&mut self) {
-        for (i, c) in self.columns.iter().enumerate() {
-            if let (Some(w), Some(slot)) = (self.saved_widths.get(&c.name), self.widths.get_mut(i)) {
-                *slot = px(*w).max(MIN_COL_W);
-            }
+    fn save_width(&mut self, col: usize, cx: &mut Context<Self>) {
+        let (Some(c), Some(w)) = (self.columns.get(col), self.widths.get(col)) else { return };
+        self.saved_widths.insert(c.name.clone(), f32::from(*w).round());
+        if let Some(key) = self.width_key.clone() {
+            data_ui::save_ui_json(cx, key, &self.saved_widths);
         }
     }
 
-    fn save_widths(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.width_key.clone() else { return };
-        for (c, w) in self.columns.iter().zip(&self.widths) {
-            self.saved_widths.insert(c.name.clone(), f32::from(*w).round());
-        }
-        data_ui::save_ui_json(cx, key, &self.saved_widths);
+    fn header_width(&self, c: &GridColumn) -> f32 {
+        (c.name.chars().count() as f32 * 7.6 + c.type_name.chars().count().min(18) as f32 * 6.4 + 50.) * self.scale
     }
 
-    fn auto_widths(&self, rows: &[Vec<Value>]) -> Vec<Pixels> {
+    fn measure(&self, rows: &[Vec<Value>]) -> Vec<(Pixels, Pixels)> {
         let cw = 8.2f32 * self.scale;
         self.columns
             .iter()
             .enumerate()
             .map(|(i, c)| {
-                if let Some(w) = self.saved_widths.get(&c.name) {
-                    return px(*w).max(MIN_COL_W);
-                }
-                let header = (c.name.chars().count() as f32 * 7.6 + c.type_name.chars().count().min(18) as f32 * 6.4 + 50.) * self.scale;
-                let mut longest = 0usize;
-                for r in rows.iter().take(60) {
-                    if let Some(v) = r.get(i) {
-                        let n = match v {
-                            Value::Null => 4,
-                            Value::Text { v } => v.chars().take(60).count(),
-                            Value::LongText { .. } => 40,
-                            _ => v.as_display().map(|s| s.chars().count()).unwrap_or(4),
-                        };
-                        longest = longest.max(n);
-                    }
-                }
-                let data = longest as f32 * cw + 2. * f32::from(self.pad()) + 2.;
-                px(header.max(data)).max(MIN_COL_W * self.scale).min((MAX_AUTO_W * self.scale).max(px(header)))
+                let chars = |v: &Value| match v {
+                    Value::Null => 4,
+                    Value::Text { v } => v.chars().take(MAX_FIT_CHARS).count(),
+                    Value::LongText { .. } => MAX_FIT_CHARS,
+                    _ => v.as_display().map_or(4, |s| s.chars().count().min(MAX_FIT_CHARS)),
+                };
+                let longest = rows.iter().take(200).filter_map(|r| r.get(i)).map(chars).max().unwrap_or(0);
+                let header = px(self.header_width(c));
+                let full = header.max(px(longest as f32 * cw + 2. * f32::from(self.pad()) + 2.)).max(MIN_COL_W * self.scale);
+                (full.min((MAX_AUTO_W * self.scale).max(header)), full)
             })
             .collect()
+    }
+
+    /// The width the user gave a column. Older versions saved all columns when one was resized,
+    /// at the width of their header: those were never chosen.
+    fn chosen_width(&self, col: usize) -> Option<Pixels> {
+        let c = &self.columns[col];
+        let w = *self.saved_widths.get(&c.name)?;
+        let header_only = (w - self.header_width(c).max(f32::from(MIN_COL_W))).abs() <= 1. && self.fit.get(col).is_some_and(|f| f.0 > px(w + 1.));
+        (!header_only).then(|| px(w).max(MIN_COL_W))
+    }
+
+    /// Space for the columns in the last layout.
+    fn room(&self) -> Pixels {
+        (self.body().size.width - self.bar()).max(px(0.))
+    }
+
+    /// Gives every column its width; space that is left goes to the columns that cut values off.
+    fn fit_widths(&mut self) {
+        let room = self.room();
+        self.fitted_to = room;
+        let chosen: Vec<Option<Pixels>> = (0..self.columns.len()).map(|i| self.chosen_width(i)).collect();
+        self.widths = chosen.iter().zip(&self.fit).map(|(c, f)| c.unwrap_or(f.0)).collect();
+        let wants: Vec<f32> = chosen.iter().zip(&self.fit).map(|(c, f)| if c.is_some() { 0. } else { f32::from(f.1 - f.0) }).collect();
+        let extra = share(f32::from(room - self.content_w()), &wants);
+        for (w, extra) in self.widths.iter_mut().zip(extra) {
+            *w += px(extra);
+        }
+        self.clamp_scroll();
     }
 
     pub fn header_h(&self) -> Pixels {
@@ -1504,8 +1549,10 @@ impl DataGrid {
     }
 
     fn on_drag_end(&mut self, cx: &mut Context<Self>) {
-        if let Some(Drag::Resize { .. }) = self.drag {
-            self.save_widths(cx);
+        if let Some(Drag::Resize { col, start_w, .. }) = self.drag
+            && self.widths.get(col) != Some(&start_w)
+        {
+            self.save_width(col, cx);
         }
         self.drag = None;
         cx.notify();
@@ -1560,6 +1607,13 @@ impl DataGrid {
         if ev.modifiers.shift && d.x == px(0.) {
             d = point(d.y, px(0.));
         }
+        // a trackpad swipe is never quite straight: don't let the rows drift sideways, or up
+        // and down while reading along one
+        if d.y.abs() > d.x.abs() * 2. {
+            d.x = px(0.);
+        } else if d.x.abs() > d.y.abs() * 2. {
+            d.y = px(0.);
+        }
         let before = self.scroll;
         self.scroll.x -= d.x;
         self.scroll.y -= d.y;
@@ -1601,7 +1655,7 @@ impl DataGrid {
     fn autofit(&mut self, col: usize, cx: &mut Context<Self>) {
         let cw = self.layout.get().char_w.max(px(7.));
         let c = &self.columns[col];
-        let header = (c.name.chars().count() as f32 * 7.6 + c.type_name.chars().count().min(18) as f32 * 6.4 + 50.) * self.scale;
+        let header = self.header_width(c);
         let mut longest = 0usize;
         for r in 0..self.row_count().min(2000) {
             let n = display_text(self.value(r, col), &self.null_text).chars().count().min(120);
@@ -1609,7 +1663,18 @@ impl DataGrid {
         }
         let w = px(header).max(cw * longest as f32 + self.pad() * 2. + px(2.)).max(MIN_COL_W).min(px(900.));
         self.widths[col] = w;
-        self.save_widths(cx);
+        self.save_width(col, cx);
+        cx.notify();
+    }
+
+    /// Forgets the widths that were chosen by hand.
+    fn reset_widths(&mut self, cx: &mut Context<Self>) {
+        self.saved_widths.clear();
+        if let Some(key) = self.width_key.clone() {
+            data_ui::save_ui_json(cx, key, &self.saved_widths);
+        }
+        self.fit = self.measure(&self.rows);
+        self.fit_widths();
         cx.notify();
     }
 
@@ -1701,6 +1766,12 @@ impl DataGrid {
             if matches!(key, "up" | "down" | "left" | "right" | "pageup" | "pagedown" | "home" | "end" | "tab") {
                 self.select_cell(0, 0, false, cx);
                 cx.stop_propagation();
+            } else if key == "space" {
+                if !layout::visible(Pane::Value, cx) {
+                    self.select_cell(0, 0, false, cx);
+                }
+                layout::toggle(Pane::Value, cx);
+                cx.stop_propagation();
             }
             return;
         }
@@ -1734,6 +1805,10 @@ impl DataGrid {
                 self.sel.kind = SelKind::Rows;
                 self.sel.extra.clear();
                 self.selection_changed(cx);
+                cx.stop_propagation();
+            }
+            "space" => {
+                layout::toggle(Pane::Value, cx);
                 cx.stop_propagation();
             }
             "escape" => {
@@ -2300,6 +2375,122 @@ impl DataGrid {
         true
     }
 
+    // ---- value panel ---------------------------------------------------------------------
+
+    /// Fills the value panel with the cell the cursor is on; called while rendering.
+    fn sync_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !layout::visible(Pane::Value, cx) {
+            self.peek = None;
+            return;
+        }
+        let peek = self.peek.get_or_insert_with(|| Peek {
+            editor: cx.new(|cx| EditorState::new(window, cx).language("text").line_number(false).folding(false).soft_wrap(true).searchable(true)),
+            at: None,
+            json: false,
+            load: None,
+        });
+        let editor = peek.editor.clone();
+        let Some((r, c)) = self.cursor() else {
+            if self.peek.as_mut().is_some_and(|p| p.at.take().is_some()) {
+                editor.update(cx, |e, cx| e.set_value("", window, cx));
+            }
+            return;
+        };
+        let value = self.value(r, c).clone();
+        let at = (self.generation, r, c, value);
+        if self.peek.as_ref().is_some_and(|p| p.at.as_ref() == Some(&at)) {
+            return;
+        }
+        let value = &at.3;
+        let json = self.columns.get(c).is_some_and(|c| c.kind == ValueKind::Json) || looks_like_json(value);
+        let text = value_full_text(value, json);
+        let load = matches!(value, Value::LongText { .. } | Value::Binary { truncated: true, .. })
+            .then(|| self.cell_request(r, c))
+            .flatten()
+            .map(|req| {
+                cx.spawn_in(window, async move |this, cx| {
+                    // not for every cell the cursor passes
+                    cx.background_executor().timer(std::time::Duration::from_millis(150)).await;
+                    let Ok(task) = this.update(cx, |_, cx| state::call(cx, move |core| core.cell_value(&req))) else { return };
+                    let Ok(full) = task.await else { return };
+                    this.update_in(cx, |this, window, cx| {
+                        let Some(peek) = &mut this.peek else { return };
+                        // cut JSON does not parse, so only now it shows that it is
+                        peek.json |= looks_like_json(&full);
+                        peek.load = None;
+                        let (text, language) = (value_full_text(&full, peek.json), if peek.json { "json" } else { "text" });
+                        peek.editor.update(cx, |e, cx| {
+                            e.set_highlighter(language, cx);
+                            e.set_value(text, window, cx);
+                        });
+                        cx.notify();
+                    })
+                    .ok();
+                })
+            });
+        editor.update(cx, |e, cx| {
+            e.set_highlighter(if json { "json" } else { "text" }, cx);
+            e.set_value(text, window, cx);
+        });
+        self.peek = Some(Peek { editor, at: Some(at), json, load });
+    }
+
+    fn render_peek(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let peek = self.peek.as_ref()?;
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
+        let cell = peek.at.as_ref().and_then(|(_, r, c, v)| Some((*r, *c, v, self.columns.get(*c)?)));
+        let note = |v: &Value| match v {
+            Value::Null => "NULL".to_string(),
+            Value::Default => "DEFAULT".into(),
+            Value::LongText { size, .. } | Value::Binary { size, .. } => format!("{} bytes{}", data_ui::fmt_count(*size as i64), if peek.load.is_some() { ", loading…" } else { "" }),
+            v => {
+                let n = v.as_display().map_or(0, |s| s.chars().count());
+                if n == 0 { "empty".into() } else { data_ui::plural(n as i64, "character", "characters") }
+            }
+        };
+        let header = h_flex().h(u(32.)).flex_none().pl(u(10.)).pr(u(6.)).gap(u(8.)).items_center().text_size(u(13.));
+        let header = match cell {
+            None => header.child(div().text_color(muted).child("Select a cell to see its value")),
+            Some((r, c, v, col)) => {
+                let editor = peek.editor.clone();
+                let can_edit = self.editable && !self.loading && !self.is_deleted(r) && !matches!(v, Value::Binary { .. });
+                header
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(col.name.clone()))
+                    .child(div().flex_none().text_size(u(12.)).text_color(muted).child(format!("{} · {}", short_type(&col.type_name), note(v))))
+                    .child(div().flex_1())
+                    .when(can_edit, |el| {
+                        el.child(data_ui::icon_button("peek-edit", DIcon::Pen, "Edit…").xsmall().on_click(cx.listener(move |this, _, window, cx| this.open_value_editor(r, c, window, cx))))
+                    })
+                    .child(data_ui::icon_button("peek-copy", DIcon::Copy, "Copy the value").xsmall().on_click(move |_, _, cx| {
+                        let text = editor.read(cx).value().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }))
+            }
+        };
+        Some(
+            div()
+                .id("value-panel")
+                .relative()
+                .flex()
+                .flex_col()
+                .flex_none()
+                .w_full()
+                .h(layout::size_of(Pane::Value, window, cx))
+                .max_h(relative(0.65))
+                .border_t_1()
+                .border_color(theme.border)
+                .bg(data_ui::recessed(cx))
+                // it lies in the grid's element: its own scrolling and clicks stay here
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .child(header.child(data_ui::icon_button("peek-close", DIcon::X, "Hide (Space)").xsmall().on_click(|_, _, cx| layout::toggle(Pane::Value, cx))))
+                .child(div().flex_1().min_h_0().w_full().child(Editor::new(&peek.editor).readonly(true).bordered(false).appearance(false).h(relative(1.))))
+                .child(layout::divider(Pane::Value))
+                .into_any_element(),
+        )
+    }
+
     // ---- value viewer / editor -----------------------------------------------------------
 
     /// Opens a dialog showing the full value (JSON pretty-printed). Loads truncated values.
@@ -2320,13 +2511,18 @@ impl DataGrid {
         let minified = is_json && !truncated && value.as_display().is_some_and(|raw| minify_json(&raw).as_deref() == Some(raw.as_str()));
         // Short values get a short editor; long or truncated ones the full height.
         let est_lines: usize = text.lines().map(|l| l.chars().count() / 80 + 1).sum::<usize>().max(1);
-        let editor_h = if truncated { px(380.) } else { px((est_lines as f32 * 20. + 28.).clamp(110., 380.)) };
+        // long texts get most of the window
+        let view = window.viewport_size();
+        let max_h = (view.height * 0.6).max(px(240.));
+        let editor_h = if truncated { max_h } else { px(est_lines as f32 * 20. + 28.).clamp(px(110.), max_h) };
+        let dialog_w = if truncated || est_lines > 12 { (view.width * 0.8).clamp(px(720.), px(1100.)) } else { px(720.) };
         let editor = cx.new(|cx| {
             EditorState::new(window, cx)
                 .language(if is_json { "json" } else { "text" })
                 .line_number(false)
                 .soft_wrap(true)
                 .folding(false)
+                .searchable(true)
                 .default_value(text.clone())
         });
         // The text Apply compares against: an unchanged editor stages nothing (JSON is shown
@@ -2380,7 +2576,7 @@ impl DataGrid {
                         .child(title.clone())
                         .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(size_note.clone())),
                 )
-                .w(px(720.))
+                .w(dialog_w)
                 .child(
                     div()
                         .h(editor_h)
@@ -2535,6 +2731,7 @@ impl DataGrid {
 
         // Body rows.
         let sel_bg = accent.opacity(0.16);
+        let cursor_row = self.cursor().map(|(r, _)| r);
         let mut col_xs: Vec<(usize, Pixels, Pixels)> = Vec::new();
         {
             let mut x = self.col_x(cols.start);
@@ -2555,6 +2752,10 @@ impl DataGrid {
             }
             if matches!(self.hover, Some(Hover::Cell(hr, _)) if hr == r) && self.drag.is_none() {
                 f.quads.push(fill(row_rect, theme.foreground.opacity(0.025)));
+            }
+            // the row of the cursor, to follow it across a wide table
+            if cursor_row == Some(r) {
+                f.quads.push(fill(row_rect, theme.foreground.opacity(0.045)));
             }
             for &(c, x, w) in &col_xs {
                 let cell = Bounds::new(point(x, y), size(w, row_h));
@@ -2864,6 +3065,10 @@ impl Render for DataGrid {
         self.scale = (f32::from(window.rem_size()) / crate::theme::BASE_FONT).clamp(0.5, 2.5);
         self.row_h = row_height(cx) * self.scale;
         self.null_text = null_text(cx).into();
+        if self.room() > px(0.) && self.room() != self.fitted_to {
+            self.fit_widths();
+        }
+        self.sync_peek(window, cx);
         let entity = cx.entity();
         let e_pre = entity.clone();
         let e_paint = entity.clone();
@@ -2871,6 +3076,11 @@ impl Render for DataGrid {
         let canvas_el = canvas(
             move |bounds, window, cx| {
                 let mut f = e_pre.read(cx).prepaint_frame(bounds, window, cx);
+                // the space changed: the columns are fitted to it in the next frame
+                if e_pre.read(cx).room() != e_pre.read(cx).fitted_to {
+                    let e = e_pre.clone();
+                    cx.defer(move |cx| e.update(cx, |_, cx| cx.notify()));
+                }
                 f.hitboxes = f.resize_zones.iter().map(|b| window.insert_hitbox(*b, HitboxBehavior::Normal)).collect();
                 f
             },
@@ -2939,6 +3149,7 @@ impl Render for DataGrid {
         });
 
         let find_bar = self.render_find(cx);
+        let peek = self.render_peek(window, cx);
         let weak = cx.entity().downgrade();
         div()
             .id("data-grid")
@@ -2999,7 +3210,9 @@ impl Render for DataGrid {
                 }
             }))
             .when_some(find_bar, |el, bar| el.child(bar))
+            .on_drag_move(layout::drag_listener(Pane::Value))
             .child(div().relative().flex_1().min_h_0().w_full().child(canvas_el).children(editor_el))
+            .children(peek)
             .context_menu(move |menu, window, cx| {
                 let pos = window.mouse_position();
                 let Some(grid) = weak.upgrade() else { return menu };
@@ -3066,7 +3279,8 @@ fn build_grid_menu(info: MenuInfo, weak: WeakEntity<DataGrid>, menu: PopupMenu, 
             .item(PopupMenuItem::new("Copy column name").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(name.clone()))))
             .item(PopupMenuItem::new("Fit width").on_click(move |_, _, cx| {
                 w2.update(cx, |g, cx| g.autofit(col, cx)).ok();
-            }));
+            }))
+            .item(PopupMenuItem::new("Reset all widths").on_click(grid_click(&weak, |g, _, cx| g.reset_widths(cx))));
     }
     let mut menu = menu
         .item(PopupMenuItem::new("Copy").disabled(!info.has).on_click(grid_click(&weak, |g, w, cx| g.copy(CopyFormat::Tsv, false, w, cx))))
@@ -3091,7 +3305,11 @@ fn build_grid_menu(info: MenuInfo, weak: WeakEntity<DataGrid>, menu: PopupMenu, 
         menu = menu.item(PopupMenuItem::new("Paste").on_click(grid_click(&weak, |g, w, cx| g.paste(w, cx))));
     }
     let Some((_, c)) = info.cur else { return menu };
-    menu = menu.separator().item(PopupMenuItem::new("View value…").on_click(grid_click(&weak, |g, w, cx| {
+    let shown = layout::visible(Pane::Value, cx);
+    menu = menu
+        .separator()
+        .item(PopupMenuItem::new(if shown { "Hide value panel (Space)" } else { "Show value panel (Space)" }).on_click(|_, _, cx| layout::toggle(Pane::Value, cx)));
+    menu = menu.item(PopupMenuItem::new("View value…").on_click(grid_click(&weak, |g, w, cx| {
         if let Some((r, c)) = g.cursor() {
             g.open_viewer(r, c, w, cx)
         }
@@ -3151,6 +3369,19 @@ fn build_grid_menu(info: MenuInfo, weak: WeakEntity<DataGrid>, menu: PopupMenu, 
 }
 
 // ---- helpers ---------------------------------------------------------------------------
+
+/// Divides `spare` over columns that can use `wants` more each, evenly until they are satisfied.
+fn share(spare: f32, wants: &[f32]) -> Vec<f32> {
+    let mut out = vec![0.; wants.len()];
+    let mut order: Vec<usize> = (0..wants.len()).filter(|i| wants[*i] > 0.).collect();
+    order.sort_by(|a, b| wants[*a].total_cmp(&wants[*b]));
+    let mut spare = spare.max(0.);
+    for (done, i) in order.iter().enumerate() {
+        out[*i] = wants[*i].min(spare / (order.len() - done) as f32);
+        spare -= out[*i];
+    }
+    out
+}
 
 fn step_horiz(cur: (usize, usize), nr: usize, nc: usize, dir: isize) -> (usize, usize) {
     let (r, c) = cur;
@@ -3380,6 +3611,14 @@ fn empty_or_text(col: &GridColumn, text: &str) -> Value {
 mod tests {
     use super::*;
     use core::prelude::v1::test;
+
+    #[test]
+    fn spare_width_goes_where_values_are_cut() {
+        assert_eq!(share(300., &[0., 50., 400., 400.]), [0., 50., 125., 125.]);
+        assert_eq!(share(1000., &[10., 20.]), [10., 20.]);
+        assert_eq!(share(-5., &[10.]), [0.]);
+        assert_eq!(share(10., &[]), Vec::<f32>::new());
+    }
 
     #[test]
     fn json_keeps_its_tokens() {

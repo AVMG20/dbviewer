@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use dbviewer_core::{
-    ApplyResult, ChangeSet, Driver, ExportFormat, ExportRequest, FindProgress, FindRequest, FindResult, PageRequest, QueryRequest, TableRef, Value,
+    ApplyResult, ChangeSet, Driver, ExportFormat, ExportRequest, FindProgress, FindRequest, FindResult, PageRequest, QueryRequest, TableRef,
     sqltext,
 };
 use gpui::prelude::FluentBuilder as _;
@@ -181,10 +181,7 @@ impl RowCount {
             let task = cx.spawn(async move |this, cx| {
                 let res = task.await;
                 this.update(cx, |this: &mut Self, cx| {
-                    this.rows = match res.ok().and_then(|r| r.into_iter().next()).and_then(|r| r.rows.into_iter().next()).and_then(|r| r.into_iter().next()) {
-                        Some(Value::Int { v }) => Some(v),
-                        _ => None,
-                    };
+                    this.rows = res.ok().and_then(|r| crate::console_model::counted(r.first()?));
                     this.failed = this.rows.is_none();
                     cx.notify();
                 })

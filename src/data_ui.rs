@@ -41,6 +41,7 @@ pub enum DIcon {
     Download,
     Refresh,
     PanelRight,
+    PanelBottom,
     ArrowLeft,
     ArrowRight,
     Search,
@@ -101,6 +102,7 @@ impl IconNamed for DIcon {
             Download => "icons/download.svg",
             Refresh => "icons/refresh-cw.svg",
             PanelRight => "icons/panel-right.svg",
+            PanelBottom => "icons/panel-bottom.svg",
             ArrowLeft => "icons/arrow-left.svg",
             ArrowRight => "icons/arrow-right.svg",
             Search => "icons/search.svg",
@@ -238,6 +240,13 @@ pub fn result_pager(r: &dbviewer_core::QueryResult, size: u32, busy: bool, cx: &
                 menu
             })),
     )
+}
+
+/// Next to `result_pager`: counts the rows of the whole query.
+pub fn count_button(busy: bool) -> gpui_component::button::Button {
+    use gpui_component::button::{Button, ButtonVariants as _};
+    use gpui_component::{Disableable as _, Sizable as _};
+    Button::new("count").small().ghost().label("Count").tooltip("Count all rows of this query").disabled(busy)
 }
 
 /// A flat toolbar icon button with tooltip.

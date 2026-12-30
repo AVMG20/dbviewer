@@ -1,5 +1,5 @@
-//! Named parameters in console SQL (`:name`), and the SELECT that counts what an UPDATE or
-//! DELETE would touch.
+//! Named parameters in console SQL (`:name`), and the SELECTs that count the rows of a query or
+//! what an UPDATE or DELETE would touch.
 use crate::model::Driver;
 use crate::sqltok::{self, Kind, Token};
 
@@ -66,6 +66,21 @@ fn literal(d: Driver, v: &str, limit: bool) -> String {
 fn plain_number(v: &str) -> bool {
     v.parse::<i64>().is_ok_and(|n| n.to_string() == v)
         || v.parse::<f64>().is_ok_and(|n| n.to_string() == v && v.contains('.') && v.bytes().all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'-')))
+}
+
+/// A SELECT that counts the rows of a query whose result has these `columns`. `None` when it is
+/// not one that can be a subquery (SHOW, EXPLAIN, PRAGMA, …).
+pub fn count_result(d: Driver, sql: &str, columns: &[String]) -> Option<String> {
+    let stmts = sqltok::split(d, sql);
+    let [stmt] = stmts.as_slice() else { return None };
+    if !matches!(sqltok::classify(d, &stmt.tokens).main.as_str(), "select" | "values" | "table") {
+        return None;
+    }
+    // MySQL wants different column names in a subquery, a result can have twice the same
+    let mut seen = std::collections::HashSet::new();
+    let twice = columns.iter().any(|c| !seen.insert(c.to_lowercase()));
+    let names = (d == Driver::Mysql && twice).then(|| format!(" ({})", (1..=columns.len()).map(|i| format!("c{i}")).collect::<Vec<_>>().join(", ")));
+    Some(format!("SELECT COUNT(*) FROM ({}\n) AS n{}", &sql[stmt.start..stmt.end], names.unwrap_or_default()))
 }
 
 /// A SELECT that counts the rows a single-table UPDATE or DELETE matches. `None` when that can't
@@ -152,6 +167,18 @@ mod tests {
         }
         // a value that looks like a parameter stays a value
         assert_eq!(fill_params(Mysql, ":a :b", |n| if n == "a" { ":b".into() } else { "é".into() }), "':b' 'é'");
+    }
+
+    #[test]
+    fn counts_the_rows_of_a_query() {
+        let count = |d, sql: &str, cols: &[&str]| count_result(d, sql, &cols.iter().map(|c| c.to_string()).collect::<Vec<_>>());
+        assert_eq!(count(Mysql, "select a from t; -- x", &["a"]).unwrap(), "SELECT COUNT(*) FROM (select a from t\n) AS n");
+        assert_eq!(count(Mysql, "with x as (select 1) select * from x", &["1"]).unwrap(), "SELECT COUNT(*) FROM (with x as (select 1) select * from x\n) AS n");
+        assert_eq!(count(Mysql, "select a.id, b.ID from a, b", &["id", "ID"]).unwrap(), "SELECT COUNT(*) FROM (select a.id, b.ID from a, b\n) AS n (c1, c2)");
+        assert!(count(Sqlite, "select a.id, b.id from a, b", &["id", "id"]).unwrap().ends_with(") AS n"));
+        for sql in ["show tables", "explain select 1", "select 1; select 2", "delete from t returning 1", ""] {
+            assert_eq!(count(Mysql, sql, &[]), None, "{sql}");
+        }
     }
 
     #[test]

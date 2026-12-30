@@ -13,7 +13,7 @@ use crate::theme::u;
 use gpui_component::button::{Button, ButtonVariants as _};
 use gpui_component::input::{Editor, EditorState, Input, InputEvent, InputState};
 use gpui_component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _, h_flex, v_flex};
+use gpui_component::{ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, WindowExt as _, h_flex, v_flex};
 use serde::{Deserialize, Serialize};
 
 use crate::data_dialogs;
@@ -1526,8 +1526,13 @@ impl TableView {
                                 .on_click(cx.listener(|this, _, _, cx| this.new_console(cx))),
                         )
                         .child(
+                            data_ui::icon_button("value-panel", DIcon::PanelBottom, "Value panel (Space)")
+                                .selected(crate::layout::visible(crate::layout::Pane::Value, cx))
+                                .on_click(|_, _, cx| crate::layout::toggle(crate::layout::Pane::Value, cx)),
+                        )
+                        .child(
                             data_ui::icon_button("record", DIcon::PanelRight, "Record panel (⌘I)")
-                                .toggled(record_open)
+                                .selected(record_open)
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_record(window, cx))),
                         )
                     }),
@@ -1551,6 +1556,7 @@ impl TableView {
                 .item(item("Find in database", "⇧⌘F", |this, window, cx| this.find_in_database(window, cx)))
                 .item(item("Structure", "", |this, _, cx| cx.emit(ViewEvent::OpenStructure(this.table.clone()))))
                 .item(item("New console", "", |this, _, cx| this.new_console(cx)))
+                .item(item("Value panel", "Space", |_, _, cx| crate::layout::toggle(crate::layout::Pane::Value, cx)))
                 .item(item("Record panel", "⌘I", |this, window, cx| this.toggle_record(window, cx)))
         })
     }

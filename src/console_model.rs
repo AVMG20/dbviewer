@@ -250,6 +250,23 @@ pub fn page_range(r: &QueryResult) -> String {
     if r.total >= 0 { format!("{range} of {}", fmt_count(r.total)) } else { range }
 }
 
+/// The query that counts all rows of a result (`None` = they are known or can't be counted).
+pub fn count_query(driver: Driver, r: &QueryResult) -> Option<String> {
+    if !r.has_result_set || r.total >= 0 || !r.error.is_empty() {
+        return None;
+    }
+    let columns: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
+    dbviewer_core::sqlparam::count_result(driver, &r.statement, &columns)
+}
+
+/// The number a count query returned.
+pub fn counted(r: &QueryResult) -> Option<i64> {
+    match r.rows.first()?.first()? {
+        dbviewer_core::Value::Int { v } => Some(*v),
+        _ => None,
+    }
+}
+
 /// "124 rows · 38 ms" / "3 rows affected" / error.
 pub fn result_summary(r: &QueryResult) -> String {
     if !r.error.is_empty() {

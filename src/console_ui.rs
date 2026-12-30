@@ -506,10 +506,18 @@ impl ConsoleView {
             .child(div().flex_none().px_1().text_size(u(13.)).text_color(theme.muted_foreground).child(summary))
             .when(cut, |el| el.child(div().flex_none().text_size(u(13.)).text_color(theme.yellow).child(format!("first {} rows", data_ui::fmt_count(entry.result.rows.len() as i64)))))
             .children(pager)
+            .when(entry.pageable && count_query(self.driver, &entry.result).is_some(), |el| {
+                el.child(data_ui::count_button(self.running.is_some()).on_click(cx.listener(|this, _, window, cx| this.count_rows(window, cx))))
+            })
             .when(self.running.is_some(), |el| el.child(Spinner::new().small().color(theme.muted_foreground)))
             .child(div().flex_1());
         let header = if rows {
             header
+                .child(
+                    data_ui::icon_button("value-panel", DIcon::PanelBottom, "Value panel (Space)")
+                        .selected(layout::visible(Pane::Value, cx))
+                        .on_click(|_, _, cx| layout::toggle(Pane::Value, cx)),
+                )
                 .child(
                     Button::new("open-tab")
                         .small()

@@ -27,13 +27,15 @@ pub enum Pane {
     History,
     /// The record panel of a table.
     Record,
+    /// The full value of the current cell, below a grid.
+    Value,
 }
 
 impl Pane {
     pub fn min(self) -> Pixels {
         match self {
             Pane::Sidebar | Pane::History => px(180.),
-            Pane::Editor => px(80.),
+            Pane::Editor | Pane::Value => px(80.),
             Pane::Record => px(240.),
         }
     }
@@ -46,7 +48,7 @@ impl Pane {
     pub fn rest(self) -> Pixels {
         match self {
             Pane::Sidebar => MIN_CONTENT,
-            Pane::Editor => px(120.),
+            Pane::Editor | Pane::Value => px(120.),
             Pane::History | Pane::Record => px(240.),
         }
     }
@@ -57,6 +59,7 @@ impl Pane {
             Pane::Editor => window.viewport_size().height * 0.4,
             Pane::History => px(300.),
             Pane::Record => px(360.),
+            Pane::Value => px(170.),
         }
     }
 }
@@ -69,8 +72,10 @@ struct Layout {
     editor: f32,
     history: f32,
     record: f32,
+    value: f32,
     sidebar_hidden: bool,
     history_hidden: bool,
+    value_shown: bool,
 }
 
 impl Layout {
@@ -80,12 +85,13 @@ impl Layout {
             Pane::Editor => &mut self.editor,
             Pane::History => &mut self.history,
             Pane::Record => &mut self.record,
+            Pane::Value => &mut self.value,
         }
     }
 
     /// The same panes shown, at their default sizes.
     fn without_sizes(self) -> Layout {
-        Layout { sidebar_hidden: self.sidebar_hidden, history_hidden: self.history_hidden, ..Default::default() }
+        Layout { sidebar_hidden: self.sidebar_hidden, history_hidden: self.history_hidden, value_shown: self.value_shown, ..Default::default() }
     }
 }
 
@@ -159,6 +165,7 @@ pub fn visible(pane: Pane, cx: &App) -> bool {
     match pane {
         Pane::Sidebar => !l.sidebar_hidden,
         Pane::History => !l.history_hidden,
+        Pane::Value => l.value_shown,
         Pane::Editor | Pane::Record => true,
     }
 }
@@ -167,6 +174,7 @@ pub fn toggle(pane: Pane, cx: &mut App) {
     update(cx, |l| match pane {
         Pane::Sidebar => l.sidebar_hidden = !l.sidebar_hidden,
         Pane::History => l.history_hidden = !l.history_hidden,
+        Pane::Value => l.value_shown = !l.value_shown,
         Pane::Editor | Pane::Record => {}
     });
 }
@@ -200,6 +208,7 @@ pub fn divider(pane: Pane) -> impl IntoElement {
         Pane::Editor => ("divide-editor", Axis::Vertical),
         Pane::History => ("divide-history", Axis::Horizontal),
         Pane::Record => ("divide-record", Axis::Horizontal),
+        Pane::Value => ("divide-value", Axis::Vertical),
     };
     resize_handle(id, axis).on_drag(PaneDrag(pane), |d: &PaneDrag, _, _, cx| cx.new(|_| d.clone())).on_click(move |ev, _, cx| {
         if ev.click_count() == 2 {
@@ -219,6 +228,7 @@ pub fn drag_listener(pane: Pane) -> impl Fn(&DragMoveEvent<PaneDrag>, &mut Windo
             Pane::Sidebar => (at.x - b.left(), b.size.width),
             Pane::Editor => (at.y - b.top(), b.size.height),
             Pane::History | Pane::Record => (b.right() - at.x, b.size.width),
+            Pane::Value => (b.bottom() - at.y, b.size.height),
         };
         let size = wanted.min(pane.max()).min(space - pane.rest()).max(pane.min());
         update(cx, |l| *l.slot(pane) = f32::from(size).round());

@@ -219,8 +219,11 @@ impl ResultView {
                     Ok(results) => match results.into_iter().rev().find(|r| r.has_result_set || !r.error.is_empty()) {
                         // the page on screen stays
                         Some(r) if page.is_some() && !r.error.is_empty() => this.error = Some(r.error),
-                        Some(r) => {
+                        Some(mut r) => {
                             this.page_size = size;
+                            if let Some(old) = this.result.as_ref().filter(|_| page.is_some() && r.total < 0) {
+                                r.total = old.total; // counted before
+                            }
                             this.show(r, cx);
                         }
                         None => {
@@ -230,6 +233,40 @@ impl ResultView {
                             this.error = Some("The query returned no result set".into());
                         }
                     },
+                    Err(e) => this.error = Some(e.message),
+                }
+                cx.emit(ViewEvent::TitleChanged);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Counts all rows of the query.
+    fn count_rows(&mut self, cx: &mut Context<Self>) {
+        let Some(sql) = self.result.as_ref().filter(|_| self.pageable && !self.running).and_then(|r| crate::console_model::count_query(self.driver, r)) else { return };
+        self.run_seq += 1;
+        let seq = self.run_seq;
+        self.running = true;
+        self.error = None;
+        cx.notify();
+        let req = QueryRequest { conn_id: self.conn_id.clone(), query_id: uuid::Uuid::new_v4().to_string(), sql, schema: self.schema.clone(), max_rows: 1, page: Some(0), ..Default::default() };
+        let task = state::call(cx, move |core| core.run_query(&req));
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            this.update(cx, |this, cx| {
+                if seq != this.run_seq {
+                    return;
+                }
+                this.running = false;
+                match res.map(|r| r.into_iter().next().unwrap_or_default()) {
+                    Ok(r) if r.error.is_empty() => {
+                        if let (Some(result), Some(n)) = (&mut this.result, crate::console_model::counted(&r)) {
+                            result.total = n;
+                        }
+                    }
+                    Ok(r) => this.error = Some(r.error),
                     Err(e) => this.error = Some(e.message),
                 }
                 cx.emit(ViewEvent::TitleChanged);
@@ -299,6 +336,7 @@ impl Render for ResultView {
                 .ok();
             })
         });
+        let can_count = self.pageable && self.result.as_ref().is_some_and(|r| crate::console_model::count_query(self.driver, r).is_some());
         let cut = pager.is_none() && self.result.as_ref().is_some_and(|r| r.has_more);
         let sql = self.sql.clone();
         let toolbar = h_flex()
@@ -370,6 +408,7 @@ impl Render for ResultView {
             .text_color(theme.muted_foreground)
             .child(summary)
             .children(pager)
+            .when(can_count, |el| el.child(data_ui::count_button(self.running).on_click(cx.listener(|this, _, _, cx| this.count_rows(cx)))))
             .when(cut, |el| el.child(div().text_color(theme.yellow).child(format!("showing first {} rows", data_ui::fmt_count(n as i64)))))
             .child(div().flex_1())
             .child(Button::new("copy-as").small().ghost().icon(Icon::new(DIcon::Copy)).label("Copy as").dropdown_menu(move |menu, _, _| {

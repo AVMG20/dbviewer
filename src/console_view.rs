@@ -987,17 +987,39 @@ impl ConsoleView {
     /// Shows the rows from `offset` on in the active result, `size` per page. Runs its statement
     /// again; the rows on screen stay until the new ones are there.
     pub(crate) fn show_page(&mut self, offset: i64, size: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = self.active_entry().filter(|e| e.pageable).map(|e| e.result.statement.clone()) else { return };
+        self.read_again(sql, offset, size, "Could not load the page", window, cx, move |this, ix, r, cx| {
+            this.page_size = size;
+            this.set_page(ix, r, cx);
+        });
+    }
+
+    /// Counts all rows of the active result.
+    pub(crate) fn count_rows(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(sql) = self.active_entry().filter(|e| e.pageable).and_then(|e| count_query(self.driver, &e.result)) else { return };
+        self.read_again(sql, 0, 1, "Could not count the rows", window, cx, |this, ix, r, _| {
+            let entry = this.output.as_mut().and_then(|o| o.entries.get_mut(ix));
+            if let (Some(entry), Some(n)) = (entry, counted(&r)) {
+                entry.result.total = n;
+            }
+        });
+    }
+
+    /// Runs `sql`, which only reads, for the active result where that ran; what is on screen stays.
+    /// `then` gets the index of that result.
+    #[allow(clippy::too_many_arguments)]
+    fn read_again(&mut self, sql: String, offset: i64, size: u32, failed: &'static str, window: &mut Window, cx: &mut Context<Self>, then: impl FnOnce(&mut Self, usize, QueryResult, &mut Context<Self>) + 'static) {
         if self.running.is_some() {
             return;
         }
         let Some(out) = &self.output else { return };
         let ix = out.active;
-        let Some(entry) = out.entries.get(ix).filter(|e| e.pageable) else { return };
+        let Some(entry) = out.entries.get(ix) else { return };
         let query_id = uuid::Uuid::new_v4().to_string();
         let req = QueryRequest {
             conn_id: self.conn_id.clone(),
             query_id: query_id.clone(),
-            sql: entry.result.statement.clone(),
+            sql,
             schema: entry.schema.clone(),
             max_rows: size,
             session_id: self.tab_id.clone(),
@@ -1019,12 +1041,9 @@ impl ConsoleView {
                     None => Err("canceled".into()),
                 });
                 match res {
-                    Ok(r) => {
-                        this.page_size = size;
-                        this.set_page(ix, r, cx);
-                    }
+                    Ok(r) => then(this, ix, r, cx),
                     Err(_) if stopped => {}
-                    Err(e) => crate::shell_dialogs::notify_error(window, cx, format!("Could not load the page: {e}")),
+                    Err(e) => crate::shell_dialogs::notify_error(window, cx, format!("{failed}: {e}")),
                 }
                 cx.emit(ViewEvent::TitleChanged);
                 cx.notify();
@@ -1037,7 +1056,7 @@ impl ConsoleView {
     }
 
     /// Puts a fetched page in result `ix`.
-    fn set_page(&mut self, ix: usize, r: QueryResult, cx: &mut Context<Self>) {
+    fn set_page(&mut self, ix: usize, mut r: QueryResult, cx: &mut Context<Self>) {
         let Some(out) = &mut self.output else { return };
         let active = out.active == ix;
         let Some(entry) = out.entries.get_mut(ix) else { return };
@@ -1046,6 +1065,9 @@ impl ConsoleView {
                 g.set_row_offset(r.offset);
                 g.set_result(&r.columns, r.rows.clone(), false, cx);
             });
+        }
+        if r.total < 0 {
+            r.total = entry.result.total; // counted before
         }
         entry.result = r;
         if active {

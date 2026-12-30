@@ -96,6 +96,10 @@ on top, results below, draggable divider.
 - Saved in ui_state as `rs:console:<conn>:<tab id>` (text, history). Old `rs:thread:…` documents
   are opened as a console: their SQL becomes the history.
 
+**Grid columns** get the width of their values once rows are there (at most 340px), and what is left
+of the window goes to the columns that still cut values off. Only a width dragged by hand is saved.
+Space shows the current cell in full in a panel below the rows (`Pane::Value`, on or off for all grids).
+
 **Grid edits**: a row index means nothing after the rows are replaced (`DataGrid::generation`), so what
 stays open meanwhile (value dialog, record panel) checks it before it writes. Nothing can be staged
 while a page loads, and whatever would drop staged edits asks first.
